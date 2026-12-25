@@ -12,6 +12,27 @@ OUT_DIR="${OUT_DIR:-$PWD/out}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WORK="${WORK:-$PWD/work}"
 
+# Reproducibility also depends on the build generator. GitHub CI runs
+# in the espressif/idf container, where export.sh puts the bundled
+# CMake/Ninja first, so CI builds with Ninja. A local shell that only
+# partially sets PATH silently falls back to Unix Makefiles, and the
+# different generator can change object/archive ordering and thus the
+# merged hash. Pin Ninja explicitly and fail loudly instead of
+# silently producing a different binary. To reproduce the CI hash
+# locally, source ESP-IDF's export.sh (which provides the bundled
+# CMake/Ninja), or build the same Ninja version yourself and use it.
+command -v ninja >/dev/null 2>&1 || {
+  echo "ERROR: ninja not found. Source ESP-IDF export.sh first" >&2
+  echo "(CI uses the bundled Ninja; Make produces a different hash)." >&2
+  exit 1
+}
+command -v cmake >/dev/null 2>&1 || {
+  echo "ERROR: cmake not found. Source ESP-IDF export.sh first." >&2
+  exit 1
+}
+echo "cmake: $(cmake --version | head -1) ($(command -v cmake))"
+echo "ninja: $(ninja --version) ($(command -v ninja))"
+
 # Reproducibility: pin every clock the toolchain might read.
 export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1766620800}"  # 2025-12-25T00:00:00Z
 export ZERO_AR_DATE=1
@@ -47,7 +68,7 @@ FRAGMENTS="$FRAGMENTS;$ROOT/scripts/sdkconfig.reproducible"
 
 cd esp32
 rm -rf "build-gnpe-$VARIANT"
-idf.py -B "build-gnpe-$VARIANT" -DIDF_TARGET=esp32s3 \
+idf.py -G Ninja -B "build-gnpe-$VARIANT" -DIDF_TARGET=esp32s3 \
   -DSDKCONFIG="build-gnpe-$VARIANT/sdkconfig" \
   -DSDKCONFIG_DEFAULTS="$FRAGMENTS" build
 

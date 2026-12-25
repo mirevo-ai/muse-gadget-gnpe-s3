@@ -96,6 +96,22 @@ key instead, and the hash will then depend on that signing step.
 This profile deviates from stock, so real-hardware boot confirmation
 is still required.
 
+The generator matters too. GitHub CI builds with Ninja, because the
+`espressif/idf` container's `export.sh` puts the bundled CMake/Ninja
+first. A local shell with a partially set PATH silently falls back
+to Unix Makefiles (idf.py picks Ninja only if it is on PATH), and the
+different generator can change ordering inside the image, so the
+merged hash differs even with identical source and toolchain. We
+therefore build with Ninja locally as well: `scripts/build.sh`
+requires `ninja` and `cmake` on PATH and passes `-G Ninja`
+explicitly, failing loudly instead of silently producing a different
+binary. If you want to reproduce the CI hash, source ESP-IDF's
+`export.sh` so the bundled CMake/Ninja are used -- or build the same
+Ninja version yourself and put it on PATH. Aligning everything on
+GNU Make instead was considered, but CI uses the IDF-bundled tools,
+so matching the build environment's own make (Ninja) is the smaller
+assumption.
+
 ## Security notes
 
 The link is not plaintext: TLS on the outside, a Noise XX session

@@ -94,6 +94,22 @@ Secure Boot自体は無効のままです。Secure Bootを有効化する場合�
 依存します。純正プロファイルからは外れるので、実機での起動確認が
 必要です。
 
+生成系（make）も効きます。GitHub側（CI）でビルドすると
+`espressif/idf`コンテナの`export.sh`で同梱CMake／Ninjaが先頭に
+来るため、ninjaが使われます。手元でPATHを部分的に組んだ状態だと
+ninja不在で黙ってUnix Makefilesに落ち（idf.pyはninjaがPATHに
+ある場合だけNinjaを選ぶ）、生成系の違いでイメージ内の配置順序が
+変わり、同一ソース・同一ツールチェーンでもmerged binのハッシュが
+変わります。そこで手元でもninjaを使うことにしました。
+`scripts/build.sh`は`ninja`と`cmake`がPATHにあることを確認し、
+`-G Ninja`を明示して、黙って別バイナリを作る代わりにエラーで
+止まります。同一ハッシュを再現したい人は、ESP-IDFの
+`export.sh`を通して同梱CMake／Ninjaを使うか、同じ版のninjaを
+自分で作ってPATHに入れて使ってください。全部をGNU Makeに
+揃える手もありますが、CIはIDF同梱の道具を使うので、それに
+依存するよりビルド環境の内蔵make（ninja）に合わせる方が
+前提が小さくなります。
+
 ## 通信路の安全性
 
 平文ではありません。外側はCA検証付きTLS、内側はNoise XX
