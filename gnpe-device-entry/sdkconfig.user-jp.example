@@ -1,0 +1,5 @@
+# User-side country fragment (not part of the GNPE device entry).
+# Append after devices/sdkconfig.gnpe-pocket-dongle-s3 in
+# SDKCONFIG_DEFAULTS when the dongle is used in Japan.
+CONFIG_HOMEHUB_WIFI_COUNTRY="JP"
+CONFIG_HOMEHUB_REGION_TEXT="JPN"

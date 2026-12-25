@@ -1,0 +1,14 @@
+# GNPE Pocket-Dongle-S3 partition table: the stock partitions.csv layout
+# (dual-OTA 2 MB slots, prod_data/prod_bak at fixed offsets) with NVS moved
+# to 0x800000. The board has 16 MB of flash while the merged image ends
+# around 0x191000, so a merged reflash at 0x0 no longer erases the SDK
+# token, Wi-Fi credentials or pairing stored in NVS. Erase-flash still
+# clears it. The table itself lives at 0x10000 (sdkconfig.defaults).
+# Name,    Type, SubType, Offset,   Size,    Flags
+otadata,   data, ota,     0x17000,  0x2000,
+phy_init,  data, phy,     0x19000,  0x1000,
+ota_0,     app,  ota_0,   0x20000,  2M,
+ota_1,     app,  ota_1,   0x220000, 2M,
+prod_data, data, 0x40,    0x420000, 0x1000,
+prod_bak,  data, 0x41,    0x421000, 0x1000,
+nvs,       data, nvs,     0x800000, 0x10000,

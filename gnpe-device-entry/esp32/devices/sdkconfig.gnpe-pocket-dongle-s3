@@ -1,0 +1,56 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# GNPE Pocket-Dongle-S3: ESP32-S3 N16R8 (16 MB flash, 8 MB octal PSRAM),
+# 80x160 ST7735 SPI display (SCLK GPIO10, MOSI GPIO11, CS GPIO12, DC GPIO13,
+# RST GPIO14, x-offset 24), BOOT button on GPIO0, native USB Serial/JTAG,
+# microSD slot (unused), no LED, no microphone or speaker. Pins measured on
+# a real unit (4GLTECELL firmware). Load last, after sdkconfig.defaults.
+CONFIG_IDF_TARGET="esp32s3"
+CONFIG_MUSE_DEVICE_MODEL_ID="muse-gadget-gnpe-pocket-dongle-s3"
+CONFIG_MUSE_DEVICE_MODEL_NAME="GNPE Pocket-Dongle-S3"
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+
+# Status face on the ST7735; no LED on this board.
+CONFIG_HOMEHUB_LED_BACKEND_GNPE_ST7735=y
+# BOOT button, active low.
+CONFIG_HOMEHUB_BUTTON_GPIO=0
+
+# 16 MB flash. The partition table keeps the stock app/prod offsets and
+# moves NVS to 0x800000, past the merged image, so reflashing a merged
+# image at 0x0 keeps the token, Wi-Fi credentials and pairing.
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="devices/partitions.gnpe-pocket-dongle-s3.csv"
+
+# Octal PSRAM holds the TLS buffers and keeps the home-network tunnel on.
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_MODE_QUAD=n
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
+
+# Country is a user setting, not a board fact: the same dongle is used in
+# many countries. CONFIG_HOMEHUB_WIFI_COUNTRY / CONFIG_HOMEHUB_REGION_TEXT
+# default to US/USA; users elsewhere append their own fragment after this
+# overlay (for example JP/JPN in Japan).
+
+# Community build hardening (not board facts; drop for a stock profile):
+# no LAN port forwarding into the VM, no error/bug reports, no OTA.
+CONFIG_HOMEHUB_NET_FORWARD=n
+CONFIG_HOMEHUB_ERROR_REPORT=n
+CONFIG_HOMEHUB_SUPPORT_BUG_REPORT=n
+CONFIG_HOMEHUB_OTA_ENABLED=n

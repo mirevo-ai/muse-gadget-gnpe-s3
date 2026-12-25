@@ -1,0 +1,11 @@
+muse-gadget-gnpe-s3
+Copyright 2026 mirevo-ai
+
+This product includes a device entry and patches for the Muse Gadgets
+SDK (https://github.com/meta/muse-gadget-sdk), Copyright Meta
+Platforms, Inc. and affiliates, licensed under the Apache License,
+Version 2.0. The SDK itself is fetched at build time and is not
+redistributed here.
+
+Modified files are marked in place; see gnpe-device-entry/ and
+patches/. This is a community project, not an official Meta project.

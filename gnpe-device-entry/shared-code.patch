@@ -1,0 +1,510 @@
+diff --git a/esp32/components/product_info/customer_product_info.c b/esp32/components/product_info/customer_product_info.c
+index a479903..0d3c80a 100644
+--- a/esp32/components/product_info/customer_product_info.c
++++ b/esp32/components/product_info/customer_product_info.c
+@@ -15,6 +15,7 @@
+  */
+ 
+ #include "customer_product_info.h"
++#include "sdkconfig.h"
+ 
+ #include <stdio.h>
+ #include <string.h>
+@@ -39,7 +40,7 @@ esp_err_t customer_product_info_get_sn(char *sn, size_t sn_len)
+ esp_err_t customer_product_info_get_region_text(char *region, size_t region_len)
+ {
+     return copy_default(region, region_len, CUSTOMER_PRODUCT_INFO_TEXT_LEN + 1u,
+-                        "USA");
++                        CONFIG_HOMEHUB_REGION_TEXT);
+ }
+ 
+ esp_err_t customer_product_info_get_colour_text(char *colour, size_t colour_len)
+diff --git a/esp32/main/CMakeLists.txt b/esp32/main/CMakeLists.txt
+index 9195749..02cc941 100644
+--- a/esp32/main/CMakeLists.txt
++++ b/esp32/main/CMakeLists.txt
+@@ -163,6 +163,8 @@ elseif(CONFIG_HOMEHUB_LED_BACKEND_WAVESHARE_SSD1681)
+     list(APPEND GADGET_SRCS "epaper_status.c" "epd_ssd1681.c")
+ elseif(CONFIG_HOMEHUB_LED_BACKEND_WAVESHARE_EPD154G)
+     list(APPEND GADGET_SRCS "epaper_status.c" "epd_154g.c")
++elseif(CONFIG_HOMEHUB_LED_BACKEND_GNPE_ST7735)
++    list(APPEND GADGET_SRCS "led_status.c" "gnpe_face.c")
+ elseif(CONFIG_HOMEHUB_LED_BACKEND_XVF3800)
+     list(APPEND GADGET_SRCS "led_status.c" "xvf3800.c")
+ else()
+diff --git a/esp32/main/Kconfig.projbuild b/esp32/main/Kconfig.projbuild
+index 5792d06..aa04ca1 100644
+--- a/esp32/main/Kconfig.projbuild
++++ b/esp32/main/Kconfig.projbuild
+@@ -202,6 +202,21 @@ menu "ESP32 Device SDK"
+ 
+     endif
+ 
++    config HOMEHUB_WIFI_COUNTRY
++        string "Wi-Fi regulatory country code"
++        default "US"
++        help
++            Two-letter country code handed to esp_wifi_set_country with
++            channels 1-13. Set it in the board overlay for boards sold
++            and used under another country's rules (for example "JP").
++
++    config HOMEHUB_REGION_TEXT
++        string "Region text for boards without product metadata"
++        default "USA"
++        help
++            Shown in the boot banner when the board has no product
++            metadata partition support (for example "JPN").
++
+     config HOMEHUB_WIFI_SSID
+         string "WiFi SSID override (dev iteration)"
+         default ""
+@@ -889,6 +904,10 @@ menu "ESP32 Device SDK"
+             bool "ESP32-C3 0.42 inch SSD1306 OLED (72x40 text status)"
+             depends on IDF_TARGET_ESP32C3
+ 
++        config HOMEHUB_LED_BACKEND_GNPE_ST7735
++            bool "GNPE Pocket-Dongle-S3 ST7735 display (status face)"
++            depends on IDF_TARGET_ESP32S3 && SPIRAM
++
+         config HOMEHUB_LED_BACKEND_NONE
+             bool "No status LED"
+     endchoice
+diff --git a/esp32/main/app.c b/esp32/main/app.c
+index 5afe283..c412ffa 100644
+--- a/esp32/main/app.c
++++ b/esp32/main/app.c
+@@ -86,6 +86,9 @@
+ #include "image_fetch.h"
+ #include "noise_tunnel.h"
+ #include "led_status.h"
++#if CONFIG_HOMEHUB_LED_BACKEND_GNPE_ST7735
++#include "gnpe_face.h"
++#endif
+ #include "session_image.h"
+ #include "daily_wake.h"
+ #include "sound_play.h"
+@@ -5379,6 +5382,28 @@ static cJSON *on_ws_command(
+     }
+ #endif
+ 
++#if CONFIG_HOMEHUB_LED_BACKEND_GNPE_ST7735
++    if (strcmp(command, "gnpe.notify") == 0) {
++        cJSON *text = params ? cJSON_GetObjectItem(params, "text") : NULL;
++        if (!cJSON_IsString(text) || !text->valuestring) {
++            return command_error("missing_param", "text is required");
++        }
++        cJSON *kind = params ? cJSON_GetObjectItem(params, "kind") : NULL;
++        int k = 0;
++        if (cJSON_IsString(kind) && kind->valuestring) {
++            if (strcmp(kind->valuestring, "activity") == 0) k = 1;
++            else if (strcmp(kind->valuestring, "approval") == 0) k = 2;
++        }
++        cJSON *hold = params ? cJSON_GetObjectItem(params, "hold_s") : NULL;
++        int hold_s = cJSON_IsNumber(hold) ? hold->valueint : 60;
++        if (hold_s < 5) hold_s = 5;
++        if (hold_s > 3600) hold_s = 3600;
++        gnpe_face_notify(k, text->valuestring, hold_s);
++        cJSON *result = cJSON_CreateObject();
++        cJSON_AddBoolToObject(result, "ok", true);
++        return result;
++    }
++#endif
+     char msg[128];
+     snprintf(msg, sizeof(msg), "unsupported command: %s", command);
+     return command_error("unsupported", msg);
+diff --git a/esp32/main/config_store.c b/esp32/main/config_store.c
+index a2b032c..b7ec691 100644
+--- a/esp32/main/config_store.c
++++ b/esp32/main/config_store.c
+@@ -28,6 +28,8 @@
+ #include "nvs.h"
+ #include "nvs_flash.h"
+ #include "esp_log.h"
++#include "esp_mac.h"
++#include "psa/crypto.h"
+ #include "esp_efuse.h"
+ #include "esp_efuse_table.h"
+ #if CONFIG_MUSE_PIXEL_AVATAR
+@@ -69,6 +71,160 @@ static void wipe(void *p, size_t n) {
+     while (n--) *b++ = 0;
+ }
+ 
++// --- Stored-secret obfuscation (not encryption) ---------------------------
++// The SDK token and Wi-Fi passwords would otherwise sit in NVS as
++// plaintext, readable in any flash dump. They are XORed with a keystream
++// derived from this device's MAC and a context label (SHA-256 blocks),
++// with a 2-byte checksum appended before the XOR, and stored base64url
++// behind an "obf1:" prefix. The MAC is public (BLE advertises it) and
++// this source is open, so this is obfuscation only: it keeps secrets out
++// of plain sight in a dump, nothing more. Real protection would be NVS
++// encryption with an eFuse HMAC key (not compiled in here).
++#define OBF_PREFIX "obf1:"
++#define OBF_PREFIX_LEN 5
++
++static bool obf_sha256(const uint8_t *data, size_t len, uint8_t out[32]) {
++    size_t got = 0;
++    return psa_crypto_init() == PSA_SUCCESS
++        && psa_hash_compute(PSA_ALG_SHA_256, data, len, out, 32, &got) == PSA_SUCCESS
++        && got == 32;
++}
++
++// XORs buf in place with the MAC+context keystream.
++static bool obf_xor(const char *context, uint8_t *buf, size_t len) {
++    uint8_t mac[6] = {0};
++    if (esp_read_mac(mac, ESP_MAC_WIFI_STA) != ESP_OK) return false;
++    size_t ctx_len = strlen(context);
++    if (ctx_len > 96) ctx_len = 96;
++    uint8_t seed[6 + 96 + 2];
++    memcpy(seed, mac, 6);
++    memcpy(seed + 6, context, ctx_len);
++    size_t done = 0;
++    uint16_t block = 0;
++    while (done < len) {
++        seed[6 + ctx_len] = (uint8_t)(block >> 8);
++        seed[6 + ctx_len + 1] = (uint8_t)block;
++        uint8_t stream[32];
++        if (!obf_sha256(seed, 6 + ctx_len + 2, stream)) return false;
++        size_t take = len - done < 32 ? len - done : 32;
++        for (size_t i = 0; i < take; i++) buf[done + i] ^= stream[i];
++        wipe(stream, sizeof(stream));
++        done += take;
++        block++;
++    }
++    return true;
++}
++
++static const char OBF_B64[] =
++    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
++
++char *config_obfuscate_secret(const char *context, const char *plain) {
++    size_t n = strlen(plain);
++    if (n == 0) {
++        char *empty = malloc(1);
++        if (empty) empty[0] = '\0';
++        return empty;
++    }
++    uint8_t *payload = malloc(n + 2);
++    if (!payload) return NULL;
++    memcpy(payload, plain, n);
++    uint8_t digest[32];
++    bool ok = obf_sha256((const uint8_t *)plain, n, digest);
++    if (ok) {
++        payload[n] = digest[0];
++        payload[n + 1] = digest[1];
++        ok = obf_xor(context, payload, n + 2);
++    }
++    wipe(digest, sizeof(digest));
++    if (!ok) {
++        wipe(payload, n + 2);
++        free(payload);
++        return NULL;
++    }
++    size_t enc_len = ((n + 2) * 4 + 2) / 3;
++    char *out = malloc(OBF_PREFIX_LEN + enc_len + 1);
++    if (!out) {
++        wipe(payload, n + 2);
++        free(payload);
++        return NULL;
++    }
++    memcpy(out, OBF_PREFIX, OBF_PREFIX_LEN);
++    size_t o = OBF_PREFIX_LEN;
++    for (size_t i = 0; i < n + 2; i += 3) {
++        size_t left = n + 2 - i;
++        uint32_t v = (uint32_t)payload[i] << 16;
++        if (left > 1) v |= (uint32_t)payload[i + 1] << 8;
++        if (left > 2) v |= payload[i + 2];
++        out[o++] = OBF_B64[(v >> 18) & 63];
++        out[o++] = OBF_B64[(v >> 12) & 63];
++        if (left > 1) out[o++] = OBF_B64[(v >> 6) & 63];
++        if (left > 2) out[o++] = OBF_B64[v & 63];
++    }
++    out[o] = '\0';
++    wipe(payload, n + 2);
++    free(payload);
++    return out;
++}
++
++static int obf_b64_val(char c) {
++    const char *hit = strchr(OBF_B64, c);
++    return hit ? (int)(hit - OBF_B64) : -1;
++}
++
++bool config_deobfuscate_secret(const char *context, const char *stored,
++                               char *out, size_t cap) {
++    if (strncmp(stored, OBF_PREFIX, OBF_PREFIX_LEN) != 0) return false;
++    const char *enc = stored + OBF_PREFIX_LEN;
++    size_t enc_len = strlen(enc);
++    if (enc_len < 4) return false;
++    size_t cap_payload = enc_len * 3 / 4 + 3;
++    uint8_t *payload = malloc(cap_payload);
++    if (!payload) return false;
++    size_t n = 0;
++    bool ok = true;
++    for (size_t i = 0; ok && i < enc_len; i += 4) {
++        size_t left = enc_len - i;
++        int v[4] = {0, 0, 0, 0};
++        for (size_t j = 0; j < left && j < 4; j++) {
++            v[j] = obf_b64_val(enc[i + j]);
++            if (v[j] < 0) ok = false;
++        }
++        if (!ok) break;
++        uint32_t bits = ((uint32_t)v[0] << 18) | ((uint32_t)v[1] << 12)
++                      | ((uint32_t)v[2] << 6) | (uint32_t)v[3];
++        payload[n++] = (uint8_t)(bits >> 16);
++        if (left > 2) payload[n++] = (uint8_t)(bits >> 8);
++        if (left > 3) payload[n++] = (uint8_t)bits;
++    }
++    if (ok && n >= 3 && obf_xor(context, payload, n)) {
++        size_t plain_len = n - 2;
++        uint8_t digest[32];
++        ok = obf_sha256(payload, plain_len, digest)
++             && digest[0] == payload[plain_len]
++             && digest[1] == payload[plain_len + 1]
++             && memchr(payload, '\0', plain_len) == NULL
++             && plain_len < cap;
++        wipe(digest, sizeof(digest));
++        if (ok) {
++            memcpy(out, payload, plain_len);
++            out[plain_len] = '\0';
++        }
++    } else {
++        ok = false;
++    }
++    wipe(payload, cap_payload);
++    free(payload);
++    return ok;
++}
++
++// Keys whose whole value is a secret: obfuscated transparently by
++// config_get_str/config_set_str. Journal-copied keys (access_token etc.)
++// are deliberately not here: copy_key() moves raw values between keys,
++// which would double-obfuscate them.
++static bool obf_is_secret_key(const char *key) {
++    return strcmp(key, "sdk_token") == 0 || strcmp(key, "password") == 0;
++}
++
+ // Splits a journal in place: access is *alen bytes, refresh runs to the end.
+ // False if it can't be read.
+ static bool split_token_update(char *journal, char **access, size_t *alen, char **refresh) {
+@@ -437,10 +593,43 @@ bool config_get_str(const char *key, char *out, size_t buf_size) {
+     if (nvs_open(NS, NVS_READONLY, &h) != ESP_OK) {
+         return false;
+     }
+-    size_t len = buf_size;
+-    esp_err_t err = nvs_get_str(h, key, out, &len);
++    size_t len = 0;
++    esp_err_t err = nvs_get_str(h, key, NULL, &len);
++    char *raw = NULL;
++    if (err == ESP_OK) {
++        raw = malloc(len ? len : 1);
++        if (!raw) {
++            nvs_close(h);
++            return false;
++        }
++        err = nvs_get_str(h, key, raw, &len);
++    }
+     nvs_close(h);
+-    return err == ESP_OK;
++    if (err != ESP_OK) {
++        if (raw) free(raw);
++        return false;
++    }
++    bool ok;
++    if (obf_is_secret_key(key) && raw[0]
++        && config_deobfuscate_secret(key, raw, out, buf_size)) {
++        ok = true;
++    } else {
++        // Legacy plaintext (or a plain key): hand it back as stored, and
++        // migrate a secret key to obfuscated form right away so the
++        // plaintext entry is superseded. The old bytes remain in their
++        // NVS page until the page is erased by garbage collection; NVS
++        // has no per-entry scrub.
++        ok = strlen(raw) < buf_size;
++        if (ok) strcpy(out, raw);
++        if (obf_is_secret_key(key) && raw[0]) {
++            if (config_set_str(key, raw)) {
++                ESP_LOGI(TAG, "migrated %s to obfuscated storage", key);
++            }
++        }
++    }
++    wipe(raw, len ? len : 1);
++    free(raw);
++    return ok;
+ }
+ 
+ static esp_err_t write_str(const char *key, const char *value) {
+@@ -474,10 +663,21 @@ bool config_set_str(const char *key, const char *value) {
+     // Some Wi-Fi/proxy/settings writers do not take the app's auth lock. Join
+     // the writer set BEFORE checking the latch: reset either observes us and
+     // defers cleanup, or we observe reset and never start an NVS write.
++    char *stored = NULL;
++    const char *to_write = value;
++    if (obf_is_secret_key(key) && value[0]) {
++        stored = config_obfuscate_secret(key, value);
++        if (!stored) return false;   // never fall back to plaintext
++        to_write = stored;
++    }
+     atomic_fetch_add(&s_config_writers, 1);
+     bool ok = !atomic_load(&s_owner_reset_blocked)
+-        && !atomic_load(&s_owner_reset_reboot_required) && write_str(key, value) == ESP_OK;
++        && !atomic_load(&s_owner_reset_reboot_required) && write_str(key, to_write) == ESP_OK;
+     atomic_fetch_sub(&s_config_writers, 1);
++    if (stored) {
++        wipe(stored, strlen(stored));
++        free(stored);
++    }
+     // Every pair writer stores the access token last: the pair there now is a setup's own, not the one withheld
+     // (unless a rollback is putting that one back).
+     if (ok && !strcmp(key, "access_token") && !atomic_load(&s_restoring_withheld)) {
+diff --git a/esp32/main/config_store.h b/esp32/main/config_store.h
+index a80306e..9ca539c 100644
+--- a/esp32/main/config_store.h
++++ b/esp32/main/config_store.h
+@@ -80,6 +80,15 @@ bool config_store_encrypted(void);
+ bool config_get_str(const char *key, char *out, size_t buf_size);
+ bool config_set_str(const char *key, const char *value);
+ 
++// Obfuscation (not encryption) for secrets kept inside larger records
++// (wifi_known's JSON password field). config_obfuscate_secret() returns a
++// malloc'd "obf1:..." string ("" for an empty secret), NULL on failure.
++// config_deobfuscate_secret() returns true only for a well-formed obf1
++// value; a legacy plaintext value returns false and is left to the caller.
++char *config_obfuscate_secret(const char *context, const char *plain);
++bool config_deobfuscate_secret(const char *context, const char *stored,
++                               char *out, size_t cap);
++
+ // What frees NVS for a setting that doesn't fit (ESP_ERR_NVS_NOT_ENOUGH_SPACE): diagnostics, never a
+ // setting. True: it freed something, so the write goes again, once. NULL (the default): nothing does.
+ typedef bool (*config_make_room_t)(void);
+diff --git a/esp32/main/led_status.c b/esp32/main/led_status.c
+index 279e5e9..9312f03 100644
+--- a/esp32/main/led_status.c
++++ b/esp32/main/led_status.c
+@@ -15,6 +15,9 @@
+  */
+ 
+ #include "led_status.h"
++#if CONFIG_HOMEHUB_LED_BACKEND_GNPE_ST7735
++#include "gnpe_face.h"
++#endif
+ #include "link_pairing.h"
+ #include "muse_bootguard.h"
+ #include "muse_local_press.h"
+@@ -1878,7 +1881,7 @@ static __attribute__((unused)) bool led_update_prompt_shown(void) {
+ }
+ 
+ bool led_status_init(void) {
+-#if !(CONFIG_HOMEHUB_LED_BACKEND_NONE || CONFIG_HOMEHUB_LED_BACKEND_MUSE)
++#if !(CONFIG_HOMEHUB_LED_BACKEND_NONE || CONFIG_HOMEHUB_LED_BACKEND_MUSE || CONFIG_HOMEHUB_LED_BACKEND_GNPE_ST7735)
+     // A setup press counts once the confirm cue is lit (cue_lit), an update's once its cue shows. Set first: a light
+     // or panel that fails to start never lights them, so no press confirms either.
+     link_pairing_set_late_prompt();
+@@ -1888,6 +1891,10 @@ bool led_status_init(void) {
+         return false;
+     }
+ 
++#if CONFIG_HOMEHUB_LED_BACKEND_GNPE_ST7735
++    gnpe_face_init();
++    return true;
++#endif
+ #if CONFIG_HOMEHUB_LED_BACKEND_NONE || CONFIG_HOMEHUB_LED_BACKEND_MUSE
+     return true;
+ #endif
+@@ -1908,6 +1915,9 @@ bool led_status_init(void) {
+ }
+ 
+ void led_status_set_state(led_state_t state) {
++#if CONFIG_HOMEHUB_LED_BACKEND_GNPE_ST7735
++    gnpe_face_set_state(state);
++#endif
+ #if CONFIG_HOMEHUB_LED_BACKEND_MUSE
+     muse_glue_led_state(state);
+     return;
+diff --git a/esp32/main/noise_control.cpp b/esp32/main/noise_control.cpp
+index e6b6bd5..1db9ab2 100644
+--- a/esp32/main/noise_control.cpp
++++ b/esp32/main/noise_control.cpp
+@@ -2232,6 +2232,22 @@ static char *build_register_json(void) {
+                 " Also returns structured capabilities: board, devices and WASM API discovery."
+ #endif
+                 , nullptr, nullptr);
++#if CONFIG_HOMEHUB_LED_BACKEND_GNPE_ST7735
++    {
++        cJSON *req = cJSON_CreateObject();
++        cJSON_AddItemToObject(req, "text", string_param(nullptr));
++        cJSON *opt = cJSON_CreateObject();
++        cJSON_AddItemToObject(opt, "kind", string_param(nullptr));
++        cJSON *hold_param = cJSON_CreateObject();
++        cJSON_AddStringToObject(hold_param, "type", "integer");
++        cJSON_AddItemToObject(opt, "hold_s", hold_param);
++        add_command(commands, "gnpe.notify",
++                    "Show a short ASCII status line on the GNPE display for "
++                    "hold_s seconds (default 60). kind: info, activity or "
++                    "approval. Display only; never approves anything.",
++                    req, opt);
++    }
++#endif
+ #if CONFIG_HOMEHUB_TUNNEL && !CONFIG_MUSE_GADGET_BLE_STANDALONE
+     // Offered only where app.c handles it: a BLE-only gadget has no network to scan.
+     add_command(commands, "device.discover",
+diff --git a/esp32/main/wifi_known.c b/esp32/main/wifi_known.c
+index 1037187..ad1b3fb 100644
+--- a/esp32/main/wifi_known.c
++++ b/esp32/main/wifi_known.c
+@@ -156,8 +156,14 @@ static void free_json_text(char *text) {
+ static cJSON *net_json(const wifi_known_net_t *net) {
+     cJSON *item = cJSON_CreateObject();
+     const char *auth = wifi_known_auth_name(net->auth);
++    // The password field is obfuscated (not encrypted; config_store.h),
++    // bound to the SSID so equal passwords on different networks differ.
++    char context[WIFI_KNOWN_SSID_MAX + 8];
++    snprintf(context, sizeof(context), "wifi:p:%s", net->ssid);
++    char *stored_pass = auth ? config_obfuscate_secret(context, net->password) : NULL;
+     bool built = item && cJSON_AddStringToObject(item, "s", net->ssid)
+-                 && (!auth || (cJSON_AddStringToObject(item, "p", net->password)
++                 && (!auth || (stored_pass
++                               && cJSON_AddStringToObject(item, "p", stored_pass)
+                                && cJSON_AddStringToObject(item, "a", auth)))
+                  && (!net->hidden || cJSON_AddTrueToObject(item, "h"))
+                  && (net->hidden || !net->hidden_unknown || cJSON_AddTrueToObject(item, "u"));
+@@ -166,6 +172,10 @@ static cJSON *net_json(const wifi_known_net_t *net) {
+         built = proxy && cJSON_AddItemToObject(item, "proxy", proxy);
+         if (!built) delete_json(proxy);
+     }
++    if (stored_pass) {
++        wipe(stored_pass, strlen(stored_pass));
++        free(stored_pass);
++    }
+     if (!built) {
+         delete_json(item);
+         return NULL;
+@@ -180,7 +190,16 @@ static void add_net_json(wifi_known_list_t *list, const cJSON *item) {
+     cJSON *p = cJSON_GetObjectItemCaseSensitive(item, "p");
+     cJSON *a = cJSON_GetObjectItemCaseSensitive(item, "a");
+     if (!cJSON_IsString(s)) return;
++    // A password field saved by this firmware is obfuscated; a legacy
++    // plaintext one is taken as-is and obfuscated on the next save.
++    char decoded[WIFI_KNOWN_PASS_MAX + 1];
++    char context[WIFI_KNOWN_SSID_MAX + 8];
++    snprintf(context, sizeof(context), "wifi:p:%s", s->valuestring);
+     const char *password = cJSON_IsString(p) ? p->valuestring : NULL;
++    if (password && config_deobfuscate_secret(context, password,
++                                              decoded, sizeof(decoded))) {
++        password = decoded;
++    }
+     wifi_known_auth_t auth = a ? (cJSON_IsString(a) ? auth_from_saved_name(a->valuestring)
+                                                     : WIFI_KNOWN_AUTH_UNKNOWN)
+                                : auth_of_password(password);
+diff --git a/esp32/main/wifi_mgr.c b/esp32/main/wifi_mgr.c
+index 0094352..d1cfc58 100644
+--- a/esp32/main/wifi_mgr.c
++++ b/esp32/main/wifi_mgr.c
+@@ -706,7 +706,7 @@ void wifi_mgr_init(void) {
+     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
+     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+     wifi_country_t country = {
+-        .cc = "US", .schan = 1, .nchan = 13,
++        .cc = CONFIG_HOMEHUB_WIFI_COUNTRY, .schan = 1, .nchan = 13,
+         .policy = WIFI_COUNTRY_POLICY_MANUAL,
+     };
+     ESP_ERROR_CHECK(esp_wifi_set_country(&country));

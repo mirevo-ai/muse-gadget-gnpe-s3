@@ -1,0 +1,6 @@
+# Reproducible-build fragment, appended last.
+# Drops the compile date/time from the app and bootloader descriptors
+# and turns on -fdebug-prefix-map for IDF/project/build/toolchain paths,
+# so the same source produces the same merged image bytes.
+CONFIG_APP_REPRODUCIBLE_BUILD=y
+CONFIG_APP_EXCLUDE_PROJECT_VER_VAR=y
