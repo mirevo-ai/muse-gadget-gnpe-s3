@@ -54,3 +54,16 @@ CONFIG_HOMEHUB_NET_FORWARD=n
 CONFIG_HOMEHUB_ERROR_REPORT=n
 CONFIG_HOMEHUB_SUPPORT_BUG_REPORT=n
 CONFIG_HOMEHUB_OTA_ENABLED=n
+
+# Reproducibility: no signed-app generation. The stock sdkconfig.defaults
+# enables CONFIG_SECURE_SIGNED_APPS_NO_SECURE_BOOT with the bundled dev
+# key; espsecure signs with RSA-PSS and a fresh random salt every build,
+# so the merged image hash changes even for identical source. Turning
+# signed generation off here makes the same source produce the same
+# merged image hash (verified by building twice and comparing SHA256).
+# This deviates from the stock profile: Secure Boot itself stays off,
+# and if you enable Secure Boot you must sign with your own key instead.
+# Real-hardware boot confirmation is still required for this profile.
+CONFIG_SECURE_SIGNED_APPS_NO_SECURE_BOOT=n
+CONFIG_SECURE_SIGNED_ON_UPDATE_NO_SECURE_BOOT=n
+CONFIG_SECURE_BOOT_BUILD_SIGNED_BINARIES=n

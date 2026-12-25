@@ -31,6 +31,10 @@ the ESP-IDF v6.1.1 build warnings
   Japan fragment. Append your own fragment for your country.
 - **Community-build hardening** in the overlay: `net.forward` off,
   error/bug reports off, OTA off. Drop that block for a stock profile.
+- **No per-build random signature**: signed-app generation is off in
+  the overlay, so the same source produces the same merged hash
+  (see Reproducibility). Secure Boot stays off; enabling it means
+  signing with your own key.
 - **`gnpe.notify`**: Muse pushes a short ASCII line (info / activity /
   approval) to the display over the existing Noise session. Display
   only; it never approves anything.
@@ -76,6 +80,21 @@ the same commit in the same container should produce byte-identical
 merged images; compare `SHA256SUMS` between CI runs, or between CI and
 a local container build, to check. Images built before this fragment
 existed embed their build date/time and will not match.
+
+One more piece was needed for that to actually hold: signed-app
+generation is turned off in the GNPE overlay
+(`CONFIG_SECURE_SIGNED_APPS_NO_SECURE_BOOT=n`,
+`CONFIG_SECURE_SIGNED_ON_UPDATE_NO_SECURE_BOOT=n`,
+`CONFIG_SECURE_BOOT_BUILD_SIGNED_BINARIES=n`). The stock
+`sdkconfig.defaults` signs the app with the bundled dev key, and
+espsecure uses RSA-PSS with a fresh random salt on every build, so
+the merged hash changed even for identical source -- the signature
+block was the only differing part. We deliberately do not sign, so
+that the same source produces the same hash. Secure Boot itself
+stays off; if you enable Secure Boot, you must sign with your own
+key instead, and the hash will then depend on that signing step.
+This profile deviates from stock, so real-hardware boot confirmation
+is still required.
 
 ## Security notes
 

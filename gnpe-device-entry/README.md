@@ -9,9 +9,13 @@ hacks in shared code beyond guarded hooks.
 - `esp32/devices/sdkconfig.gnpe-pocket-dongle-s3` — board overlay.
   Country-neutral: the same dongle is used in many countries, so no
   country is baked in. 16 MB flash, octal PSRAM, BOOT GPIO0, ST7735
-  backend. The last block (net.forward / error_report / bug_report /
-  OTA off) is community-build hardening, not a board fact; drop it for
-  a stock profile.
+  backend. The last blocks (net.forward / error_report / bug_report /
+  OTA off, and signed-app generation off) are community-build choices,
+  not board facts; drop them for a stock profile. Signed generation
+  is off because espsecure's RSA-PSS salt is random per build, which
+  breaks same-source/same-hash reproducibility; Secure Boot stays off,
+  and enabling it requires signing with your own key. Real-hardware
+  boot confirmation is still required for this profile.
 - `esp32/devices/partitions.gnpe-pocket-dongle-s3.csv` — stock layout
   with NVS at 0x800000 (past the merged image), so a merged reflash at
   0x0 keeps token/Wi-Fi/pairing. Same placement style as the OLIGHKER
@@ -54,4 +58,4 @@ idf.py -B build-gnpe -DIDF_TARGET=esp32s3 \
 - CLA is required for a PR; an issue with this entry attached is the
   no-CLA route.
 
-文書版数： Ver 1.00
+文書版数： Ver 1.01

@@ -30,6 +30,10 @@ up/down、切断時のSAD顔、トークン未設定画面。状態が目で見�
 `gnpe-device-entry/sdkconfig.user-jp.example`を後ろに足します
 ・**自前ビルドの硬化**: `net.forward`、error/bug report、OTAを
 切っています
+・**毎回ランダムな署名はなし**: 署名付きアプリ生成をoverlayで
+切っているので、同一ソースでビルドしたら同一ハッシュになります
+（「再現性」参照）。Secure Bootは無効のままで、有効化する場合は
+自分の鍵での署名が必要です
 ・**`gnpe.notify`**: Museから短文（info / activity / approval）を
 表示へ送れます。表示専用で、承認の実行はしません
 ・**保存時の難読化**（暗号化ではありません）: トークンとWi-Fi
@@ -74,6 +78,21 @@ SDKコミット、ESP-IDF v6.1.1、`SOURCE_DATE_EPOCH`、`ZERO_AR_DATE`、
 CI同士、あるいはCIと手元コンテナで`SHA256SUMS`を比べて確認して
 ください。この断片を入れる前のイメージはビルド日時が埋まって
 いるので一致しません。
+
+もう1つ必要だったのが、署名付きアプリ生成を切ることです。
+GNPEのoverlayで
+`CONFIG_SECURE_SIGNED_APPS_NO_SECURE_BOOT=n`、
+`CONFIG_SECURE_SIGNED_ON_UPDATE_NO_SECURE_BOOT=n`、
+`CONFIG_SECURE_BOOT_BUILD_SIGNED_BINARIES=n`
+にしています。純正の`sdkconfig.defaults`は同梱の開発鍵でアプリに
+署名しますが、espsecureのRSA-PSS署名はsaltが毎回ランダムなので、
+同一ソースでもmerged binのハッシュが変わってしまいました
+（違っていたのは署名ブロックだけでした）。同一ソースでビルド
+したら同一ハッシュになるよう、毎回ランダムな署名はやめています。
+Secure Boot自体は無効のままです。Secure Bootを有効化する場合は
+自分の鍵で別途署名が必要で、その場合はハッシュも署名手順に
+依存します。純正プロファイルからは外れるので、実機での起動確認が
+必要です。
 
 ## 通信路の安全性
 
