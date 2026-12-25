@@ -1,0 +1,7 @@
+work/
+out/
+*.bin
+sdkconfig
+sdkconfig.old
+build*/
+__pycache__/
