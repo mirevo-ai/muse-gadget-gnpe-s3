@@ -17,15 +17,25 @@ jobs:
       matrix:
         variant: [jp, neutral]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Build merged firmware (${{ matrix.variant }})
         env:
           VARIANT: ${{ matrix.variant }}
         run: |
           . "$IDF_PATH/export.sh"
           bash scripts/build.sh
+      - name: Publish checksums to job summary
+        run: |
+          {
+            echo "### SHA256SUMS (${{ matrix.variant }})"
+            echo ''
+            echo '```text'
+            cat out/SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat out/SHA256SUMS
       - name: Upload merged image and checksums
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: muse-gadget-gnpe-s3-${{ matrix.variant }}
           path: |
