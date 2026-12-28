@@ -20,6 +20,21 @@ pinned SDK commit at build time, plus a version-conditional patch for
 the ESP-IDF v6.1.1 build warnings
 ([meta/muse-gadget-sdk#948](https://github.com/meta/muse-gadget-sdk/issues/948)).
 
+## Hardware caveat: the antenna is very weak
+
+The GNPE Pocket-Dongle-S3's PCB antenna is, frankly, terrible.
+Measured on real hardware: even under 2 m from an access point set
+to low transmit power, RSSI fell to about -75 to -85 dBm. For
+anything needing sustained throughput, such as `gnpe.stream` video,
+put the dongle close to the AP (around 1 m already helps; sitting
+on top of the AP it streamed a full loop with no rebuffering) or
+lower the bitrate. QUIC/HTTP/3 held up much better than HTTP/2 on
+that lossy link (about 300-350 KB/s with the buffer full, versus
+about 200 KB/s and draining; see Transport below), but no protocol
+fixes a weak physical layer -- occasional rebuffering at a bad spot
+is the antenna, not the code. Ordinary `gnpe.notify` use does not
+care.
+
 ## What is different from a stock build
 
 - **Status face** on the ST7735: boot animation, pairing prompt,

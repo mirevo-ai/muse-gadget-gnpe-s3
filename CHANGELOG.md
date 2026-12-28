@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Docs only (2026-12-28): README (EN/JA) now warns that the
+  dongle's PCB antenna is very weak (measured RSSI about -75 to
+  -85 dBm under 2 m from a low-power AP) and that streaming wants
+  the dongle near the AP or a lower bitrate. No code change; the
+  v0.2.0 binaries and hashes are unchanged.
+
 ## v0.2.0 - 2026-12-28
 
 Full-screen display and video: DMA double-buffered ST7735 output,
