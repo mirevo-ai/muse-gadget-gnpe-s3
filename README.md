@@ -8,9 +8,11 @@ dongle with a small display: 16 MB flash, 8 MB octal PSRAM, ST7735
 80x160 LCD, one BOOT button, no LED, no microphone.
 
 Verified on real hardware: BLE pairing, Wi-Fi connection, the tunnel
-to the Muse VM, LAN device discovery (`device.discover`), and a custom
+to the Muse VM, LAN device discovery (`device.discover`), a custom
 `gnpe.notify` command that pushes a short status line from Muse to
-the display.
+the display, and full-screen image / animation / video streaming
+commands (`gnpe.image`, `gnpe.anim`, `gnpe.fetch`, `gnpe.stream`)
+at 30 fps on the 80x160 display.
 
 This repository is not a fork. It carries a mergeable device entry
 (overlay + partition table + display backend) that is applied to a
@@ -42,6 +44,96 @@ the ESP-IDF v6.1.1 build warnings
   Wi-Fi passwords are XORed with a device-derived keystream before
   they are stored in NVS, so a raw dump does not show them in
   plaintext. The source is open, so treat this as a speed bump only.
+
+## Display commands and file formats
+
+All of these are display-only; none of them approves or executes
+anything. The dongle does **not** decode mp4 (or any standard video
+codec). Video is transcoded off-device into the small frame format
+below, and the dongle plays raw/RLE RGB565 frames.
+
+- **`gnpe.image`**: one 80x160 frame pushed over the tunnel, raw
+  RGB565 big-endian (25,600 bytes) or RLE (repeated
+  `{count u8 (1-255), colour u16 BE}`), shown for `hold_s`.
+- **`gnpe.anim`**: build a clip in PSRAM one frame per chunk command
+  (same two encodings, at most 90 frames, fps 1-60), then play it
+  locally. `gnpe.anim demo` plays a built-in test pattern.
+- **`gnpe.fetch {url, sha256?, loops?, fps?}`**: the tunnel carries
+  only a URL; the dongle downloads a GNPC clip file over Wi-Fi,
+  decodes it into PSRAM and plays it. `loops: 0` is forever. An
+  optional whole-file SHA-256 is checked before playback.
+- **`gnpe.stream {url, loops?, fps?}`**: HLS-like streaming. The URL
+  is an m3u8-style playlist whose segment lines are GNPC files.
+  Segments play from a PSRAM ring buffer (120 frames) while the
+  next ones prefetch, so length is not capped at one clip and the
+  server can be plain static hosting. A playlist with
+  `#EXT-X-ENDLIST` is VOD (`loops: 0` is forever); without it the
+  playlist is reloaded and new segments (by
+  `#EXT-X-MEDIA-SEQUENCE`) keep playing, like live HLS. BOOT short
+  press stops playback.
+
+### GNPC clip format (v1)
+
+All integers little-endian:
+
+- Header, 16 bytes: magic `GNPC`, version u8 = 1, fps u8 (1-60),
+  frames u16 (at most 90), width u16 = 80, height u16 = 160,
+  reserved u32 = 0.
+- Per frame: payload length u32, encoding u8, payload.
+  Encoding 0 = raw565 (25,600 bytes of RGB565 big-endian, wire
+  order), encoding 1 = rle565 (repeated
+  `{count u8 (1-255), colour u16 BE}`, counts summing to 12,800
+  pixels). Per-frame payload cap 38,400 bytes; whole clip/segment
+  download cap 3.5 MB.
+
+### Stream playlist format
+
+An m3u8 subset: `#EXTM3U`, `#EXT-X-MEDIA-SEQUENCE`, `#EXTINF`,
+`#EXT-X-ENDLIST`. Every non-tag line is one GNPC segment (at most
+90 frames), given as an absolute http/https URL or a path relative
+to the playlist. Caps: playlist 64 KB, 512 segments per playlist,
+10 s read timeout. There is no per-segment hash, so serve over
+https (or a trusted LAN) for integrity. Note that a signed playlist
+URL does not sign relative segment URLs.
+
+`tools/make_stream.py` is the transcoder side: ffmpeg scales/crops
+any input to 80x160 RGB565BE frames, RLE-encodes each frame when
+that is smaller, packs GNPC segments and writes `index.m3u8`
+(VOD, or `--live` for a rolling-window live playlist;
+`--check` re-verifies a directory against the dongle's rules).
+Serve the output directory with any static HTTP server or object
+store; Muse then sends only the playlist URL. Raw rate is
+768 KB/s at 30 fps before RLE; if Wi-Fi cannot keep up, lower fps
+first.
+
+### Transport: HTTP/3 first
+
+`gnpe.fetch` / `gnpe.stream` over https try QUIC/HTTP/3 first
+([78/esp-http3](https://github.com/78/esp-http3) 1.6.5,
+Apache-2.0, fetched at build time and pinned in
+`dependencies.lock`; see NOTICE), falling back to HTTP/1.1 with
+keep-alive and redirects (at most 3, never https down to http).
+Plain http (LAN hosting) is HTTP/1.1 from the start. Segment
+prefetch runs as multiplexed HTTP/3 streams on one connection.
+No credentials, cookies or token are sent on either transport.
+
+Why QUIC: measured on real hardware (2026-12-28) on a weak-RF
+link (RSSI about -78 dBm), HTTP/2 held about 200 KB/s and the
+ring drained, while QUIC on the same link held 300-350 KB/s with
+the ring full. HTTP/2 support was therefore removed again; the
+full history is in [CHANGELOG.md](CHANGELOG.md).
+
+Two caveats. Certificate date verification needs wall-clock time,
+so the first HTTP/3 attempt runs a one-shot SNTP sync
+(pool.ntp.org, then stops; no periodic polling). And esp-http3
+takes one DER trust anchor per connection, so a short root list
+(DigiCert G2/G3, ISRG Root X1, GTS Root R1, Amazon Root CA 1) is
+tried in order; a host chaining elsewhere, without QUIC, or on a
+non-443 port falls back to HTTP/1.1. Root rotation needs a
+firmware update -- this is more fragile than the HTTP/1.1 CA
+bundle, and esp-http3 itself is a young library (started
+2025-11-29), so the version is pinned and updates get a diff
+audit first.
 
 ## Build
 

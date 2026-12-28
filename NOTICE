@@ -9,3 +9,15 @@ redistributed here.
 
 Modified files are marked in place; see gnpe-device-entry/ and
 patches/. This is a community project, not an official Meta project.
+
+HTTP/3 client (gnpe.fetch / gnpe.stream over https, QUIC):
+- 78/esp-http3 1.6.5, Copyright Terrence and esp-http3
+  contributors, Apache License 2.0. Fetched from the ESP
+  Component Registry at build time (exact version in
+  gnpe-device-entry/apply_gnpe_entry.py, hash in
+  gnpe-device-entry/esp32/dependencies.lock) and not
+  redistributed here; its license text ships inside the fetched
+  component. gnpe_h3.cc / gnpe_h3.h are this project's wrapper.
+- The trust anchors in gnpe_h3_roots.h are public root CA
+  certificates (DigiCert, ISRG, Google Trust Services, Amazon),
+  reproduced as DER for certificate verification.

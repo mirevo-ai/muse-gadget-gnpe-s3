@@ -53,7 +53,10 @@ git clean -fdq esp32/devices esp32/main
 cp -r "$ROOT/gnpe-device-entry/esp32/devices/." esp32/devices/
 cp "$ROOT/gnpe-device-entry/esp32/main/gnpe_face.c" \
    "$ROOT/gnpe-device-entry/esp32/main/gnpe_face.h" \
-   "$ROOT/gnpe-device-entry/esp32/main/gnpe_glyphs.h" esp32/main/
+   "$ROOT/gnpe-device-entry/esp32/main/gnpe_glyphs.h" \
+   "$ROOT/gnpe-device-entry/esp32/main/gnpe_h3.cc" \
+   "$ROOT/gnpe-device-entry/esp32/main/gnpe_h3.h" \
+   "$ROOT/gnpe-device-entry/esp32/main/gnpe_h3_roots.h" esp32/main/
 python3 "$ROOT/gnpe-device-entry/apply_gnpe_entry.py"
 
 # ESP-IDF v6.1.1 warning fix (version-conditional; meta/muse-gadget-sdk#948)
@@ -65,6 +68,11 @@ if [ "$VARIANT" = "jp" ]; then
   FRAGMENTS="$FRAGMENTS;$ROOT/gnpe-device-entry/sdkconfig.user-jp.example"
 fi
 FRAGMENTS="$FRAGMENTS;$ROOT/scripts/sdkconfig.reproducible"
+
+# Pin managed-component versions AND hashes: without the shipped
+# lock the component manager re-resolves "~" ranges at build time
+# and the same source can silently pick up newer components.
+cp "$ROOT/gnpe-device-entry/esp32/dependencies.lock" esp32/dependencies.lock
 
 cd esp32
 rm -rf "build-gnpe-$VARIANT"

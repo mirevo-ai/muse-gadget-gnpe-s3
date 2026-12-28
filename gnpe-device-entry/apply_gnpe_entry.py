@@ -110,9 +110,30 @@ edit("esp32/main/led_status.c",
 edit("esp32/main/CMakeLists.txt",
 """elseif(CONFIG_HOMEHUB_LED_BACKEND_XVF3800)""",
 """elseif(CONFIG_HOMEHUB_LED_BACKEND_GNPE_ST7735)
-    list(APPEND GADGET_SRCS "led_status.c" "gnpe_face.c")
+    list(APPEND GADGET_SRCS "led_status.c" "gnpe_face.c" "gnpe_h3.cc")
 elseif(CONFIG_HOMEHUB_LED_BACKEND_XVF3800)""")
 
+
+
+# 6b. HTTP/3 for gnpe.fetch / gnpe.stream: 78/esp-http3 1.6.5
+# (Apache-2.0, QUIC/HTTP/3 client, C++17; gnpe_h3.cc is the thin
+# C wrapper). Audited 2026-12-27: no telemetry or other-destination
+# traffic, fail-closed certificate verification against one DER
+# anchor (gnpe_h3_roots.h), IPv4 only. Fetched from the ESP
+# Component Registry at build time, exact version pinned here and
+# hash pinned in dependencies.lock. Only the GNPE backend pulls
+# it in; other boards are unaffected.
+edit("esp32/main/idf_component.yml",
+"""  idf:
+    version: ">=5.1"
+""",
+"""  78/esp-http3:
+    version: "==1.6.5"
+    rules:
+      - if: "$CONFIG{HOMEHUB_LED_BACKEND_GNPE_ST7735} == True"
+  idf:
+    version: ">=5.1"
+""")
 
 # 7. gnpe.notify command: Muse pushes a short status line to the display.
 # Display only; it never executes an approval. Guarded to this backend.
@@ -122,6 +143,7 @@ edit("esp32/main/app.c",
 """#include "led_status.h"
 #if CONFIG_HOMEHUB_LED_BACKEND_GNPE_ST7735
 #include "gnpe_face.h"
+#include "mbedtls/base64.h"
 #endif
 """)
 edit("esp32/main/app.c",
@@ -149,6 +171,60 @@ edit("esp32/main/app.c",
         return result;
     }
 #endif
+#if CONFIG_HOMEHUB_LED_BACKEND_GNPE_ST7735
+    if (strcmp(command, "gnpe.image") == 0 || strcmp(command, "gnpe.anim") == 0) {
+        bool anim = strcmp(command, "gnpe.anim") == 0;
+        cJSON *action = params ? cJSON_GetObjectItem(params, "action") : NULL;
+        const char *act = cJSON_IsString(action) && action->valuestring
+                              ? action->valuestring : (anim ? "" : "show");
+        cJSON *fps_j = params ? cJSON_GetObjectItem(params, "fps") : NULL;
+        int fps = cJSON_IsNumber(fps_j) ? fps_j->valueint : 15;
+        bool ok = false;
+        if (anim && strcmp(act, "stop") == 0) {
+            gnpe_face_anim_stop(); ok = true;
+        } else if (anim && strcmp(act, "demo") == 0) {
+            cJSON *sec = params ? cJSON_GetObjectItem(params, "seconds") : NULL;
+            ok = gnpe_face_anim_demo(fps, cJSON_IsNumber(sec) ? sec->valueint : 10);
+        } else if (anim && strcmp(act, "begin") == 0) {
+            cJSON *fr = params ? cJSON_GetObjectItem(params, "frames") : NULL;
+            ok = cJSON_IsNumber(fr) && gnpe_face_anim_begin(fps, fr->valueint);
+        } else if (anim && strcmp(act, "play") == 0) {
+            cJSON *lp = params ? cJSON_GetObjectItem(params, "loops") : NULL;
+            ok = gnpe_face_anim_play(cJSON_IsNumber(lp) ? lp->valueint : 1);
+        } else if (!anim || strcmp(act, "chunk") == 0) {
+            cJSON *data = params ? cJSON_GetObjectItem(params, "data_b64") : NULL;
+            cJSON *enc = params ? cJSON_GetObjectItem(params, "encoding") : NULL;
+            int encoding = cJSON_IsString(enc) && enc->valuestring &&
+                           strcmp(enc->valuestring, "rle565") == 0 ? 1 : 0;
+            if (!cJSON_IsString(data) || !data->valuestring)
+                return command_error("missing_param", "data_b64 is required");
+            size_t b64_len = strlen(data->valuestring);
+            size_t cap = b64_len * 3 / 4 + 3;
+            uint8_t *buf = malloc(cap);
+            size_t got = 0;
+            if (buf && mbedtls_base64_decode(buf, cap, &got,
+                        (const uint8_t *)data->valuestring, b64_len) == 0) {
+                if (anim) {
+                    ok = gnpe_face_anim_chunk(buf, got, encoding);
+                } else {
+                    cJSON *hold = params ? cJSON_GetObjectItem(params, "hold_s") : NULL;
+                    int hold_s = cJSON_IsNumber(hold) ? hold->valueint : 60;
+                    if (hold_s < 1) hold_s = 1;
+                    if (hold_s > 3600) hold_s = 3600;
+                    ok = gnpe_face_image(buf, got, encoding, hold_s);
+                }
+            }
+            free(buf);
+        }
+        if (!ok)
+            return command_error("bad_param",
+                "gnpe.image/anim: check action, encoding and frame size "
+                "(80x160 raw565=25600B or rle565)");
+        cJSON *result = cJSON_CreateObject();
+        cJSON_AddBoolToObject(result, "ok", true);
+        return result;
+    }
+#endif
     char msg[128];
     snprintf(msg, sizeof(msg), "unsupported command: %s", command);""")
 edit("esp32/main/noise_control.cpp",
@@ -168,6 +244,192 @@ edit("esp32/main/noise_control.cpp",
                     "hold_s seconds (default 60). kind: info, activity or "
                     "approval. Display only; never approves anything.",
                     req, opt);
+    }
+    {
+        cJSON *req = cJSON_CreateObject();
+        cJSON_AddItemToObject(req, "data_b64", string_param(nullptr));
+        cJSON *opt = cJSON_CreateObject();
+        cJSON_AddItemToObject(opt, "encoding", string_param(nullptr));
+        cJSON *hold_param = cJSON_CreateObject();
+        cJSON_AddStringToObject(hold_param, "type", "integer");
+        cJSON_AddItemToObject(opt, "hold_s", hold_param);
+        add_command(commands, "gnpe.image",
+                    "Show an 80x160 image on the GNPE display for hold_s "
+                    "seconds (default 60). data_b64 is base64 of raw RGB565 "
+                    "big-endian (25600 bytes, encoding raw565) or RLE "
+                    "(encoding rle565: repeated count u8 + colour u16 BE). "
+                    "Display only.",
+                    req, opt);
+    }
+    {
+        cJSON *opt = cJSON_CreateObject();
+        cJSON_AddItemToObject(opt, "action", string_param(nullptr));
+        cJSON_AddItemToObject(opt, "data_b64", string_param(nullptr));
+        cJSON_AddItemToObject(opt, "encoding", string_param(nullptr));
+        const char *ints[] = {"fps", "frames", "loops", "seconds"};
+        for (int i = 0; i < 4; i++) {
+            cJSON *ip = cJSON_CreateObject();
+            cJSON_AddStringToObject(ip, "type", "integer");
+            cJSON_AddItemToObject(opt, ints[i], ip);
+        }
+        add_command(commands, "gnpe.anim",
+                    "Animation on the GNPE display. action demo: locally "
+                    "generated test animation at fps for seconds. "
+                    "action begin (fps, frames<=90), then one chunk per "
+                    "frame (data_b64, encoding raw565|rle565, 80x160), "
+                    "then play (loops, 0=forever). action stop ends it. "
+                    "Playback is local, so fps does not depend on the "
+                    "tunnel. Display only.",
+                    nullptr, opt);
+    }
+#endif
+#if CONFIG_HOMEHUB_TUNNEL && !CONFIG_MUSE_GADGET_BLE_STANDALONE
+    // Offered only where app.c handles it: a BLE-only gadget has no network to scan.""")
+
+# 7b. gnpe.fetch command: the tunnel carries only a URL (and optional
+# SHA-256); the dongle downloads the GNPC clip over Wi-Fi itself.
+# Display only; URL/size/hash validation lives in gnpe_face.c.
+edit("esp32/main/app.c",
+"""    char msg[128];
+    snprintf(msg, sizeof(msg), "unsupported command: %s", command);""",
+"""#if CONFIG_HOMEHUB_LED_BACKEND_GNPE_ST7735
+    if (strcmp(command, "gnpe.fetch") == 0) {
+        cJSON *action = params ? cJSON_GetObjectItem(params, "action") : NULL;
+        if (cJSON_IsString(action) && action->valuestring &&
+            strcmp(action->valuestring, "status") == 0) {
+            char status[64];
+            gnpe_face_fetch_status(status, sizeof(status));
+            cJSON *result = cJSON_CreateObject();
+            cJSON_AddBoolToObject(result, "ok", true);
+            cJSON_AddStringToObject(result, "status", status);
+            return result;
+        }
+        cJSON *url = params ? cJSON_GetObjectItem(params, "url") : NULL;
+        if (!cJSON_IsString(url) || !url->valuestring) {
+            return command_error("missing_param", "url is required");
+        }
+        cJSON *sha = params ? cJSON_GetObjectItem(params, "sha256") : NULL;
+        cJSON *lp = params ? cJSON_GetObjectItem(params, "loops") : NULL;
+        cJSON *fps_j = params ? cJSON_GetObjectItem(params, "fps") : NULL;
+        if (!gnpe_face_fetch(url->valuestring,
+                             cJSON_IsString(sha) ? sha->valuestring : NULL,
+                             cJSON_IsNumber(lp) ? lp->valueint : 3,
+                             cJSON_IsNumber(fps_j) ? fps_j->valueint : 0)) {
+            return command_error("bad_param",
+                "gnpe.fetch: check url (http/https, <=512 chars, no "
+                "userinfo), sha256 (64 hex), loops, fps; or a fetch "
+                "is already running");
+        }
+        cJSON *result = cJSON_CreateObject();
+        cJSON_AddBoolToObject(result, "ok", true);
+        cJSON_AddStringToObject(result, "status", "fetching");
+        return result;
+    }
+#endif
+    char msg[128];
+    snprintf(msg, sizeof(msg), "unsupported command: %s", command);""")
+edit("esp32/main/noise_control.cpp",
+"""#if CONFIG_HOMEHUB_TUNNEL && !CONFIG_MUSE_GADGET_BLE_STANDALONE
+    // Offered only where app.c handles it: a BLE-only gadget has no network to scan.""",
+"""#if CONFIG_HOMEHUB_LED_BACKEND_GNPE_ST7735
+    {
+        cJSON *opt = cJSON_CreateObject();
+        cJSON_AddItemToObject(opt, "url", string_param(nullptr));
+        cJSON_AddItemToObject(opt, "sha256", string_param(nullptr));
+        cJSON_AddItemToObject(opt, "action", string_param(nullptr));
+        const char *ints[] = {"loops", "fps"};
+        for (int i = 0; i < 2; i++) {
+            cJSON *ip = cJSON_CreateObject();
+            cJSON_AddStringToObject(ip, "type", "integer");
+            cJSON_AddItemToObject(opt, ints[i], ip);
+        }
+        add_command(commands, "gnpe.fetch",
+                    "Download a GNPC animation clip (80x160, <=90 frames) "
+                    "from an http/https URL over Wi-Fi and play it on the "
+                    "GNPE display. Params: url, optional sha256 (64 hex; "
+                    "playback only on match), loops (default 3, 0=forever), "
+                    "fps (0=clip header). action=status reports progress. "
+                    "Display only.",
+                    nullptr, opt);
+    }
+#endif
+#if CONFIG_HOMEHUB_TUNNEL && !CONFIG_MUSE_GADGET_BLE_STANDALONE
+    // Offered only where app.c handles it: a BLE-only gadget has no network to scan.""")
+
+
+# 7c. gnpe.stream command: HLS-like segmented streaming. The tunnel
+# carries only a playlist URL; the dongle pulls GNPC segments over
+# Wi-Fi into a ring buffer and plays while prefetching. Display only;
+# playlist/segment validation lives in gnpe_face.c.
+edit("esp32/main/app.c",
+"""    char msg[128];
+    snprintf(msg, sizeof(msg), "unsupported command: %s", command);""",
+"""#if CONFIG_HOMEHUB_LED_BACKEND_GNPE_ST7735
+    if (strcmp(command, "gnpe.stream") == 0) {
+        cJSON *action = params ? cJSON_GetObjectItem(params, "action") : NULL;
+        const char *act = cJSON_IsString(action) && action->valuestring
+                              ? action->valuestring : "";
+        if (strcmp(act, "status") == 0) {
+            char status[80];
+            gnpe_face_stream_status(status, sizeof(status));
+            cJSON *result = cJSON_CreateObject();
+            cJSON_AddBoolToObject(result, "ok", true);
+            cJSON_AddStringToObject(result, "status", status);
+            return result;
+        }
+        if (strcmp(act, "stop") == 0) {
+            gnpe_face_stream_stop();
+            cJSON *result = cJSON_CreateObject();
+            cJSON_AddBoolToObject(result, "ok", true);
+            return result;
+        }
+        cJSON *url = params ? cJSON_GetObjectItem(params, "url") : NULL;
+        if (!cJSON_IsString(url) || !url->valuestring) {
+            return command_error("missing_param", "url is required");
+        }
+        cJSON *lp = params ? cJSON_GetObjectItem(params, "loops") : NULL;
+        cJSON *fps_j = params ? cJSON_GetObjectItem(params, "fps") : NULL;
+        if (!gnpe_face_stream(url->valuestring,
+                              cJSON_IsNumber(lp) ? lp->valueint : 1,
+                              cJSON_IsNumber(fps_j) ? fps_j->valueint : 0)) {
+            return command_error("bad_param",
+                "gnpe.stream: check url (http/https playlist, <=512 "
+                "chars, no userinfo), loops, fps; or a fetch/stream "
+                "is already running");
+        }
+        cJSON *result = cJSON_CreateObject();
+        cJSON_AddBoolToObject(result, "ok", true);
+        cJSON_AddStringToObject(result, "status", "buffering");
+        return result;
+    }
+#endif
+    char msg[128];
+    snprintf(msg, sizeof(msg), "unsupported command: %s", command);""")
+edit("esp32/main/noise_control.cpp",
+"""#if CONFIG_HOMEHUB_TUNNEL && !CONFIG_MUSE_GADGET_BLE_STANDALONE
+    // Offered only where app.c handles it: a BLE-only gadget has no network to scan.""",
+"""#if CONFIG_HOMEHUB_LED_BACKEND_GNPE_ST7735
+    {
+        cJSON *opt = cJSON_CreateObject();
+        cJSON_AddItemToObject(opt, "url", string_param(nullptr));
+        cJSON_AddItemToObject(opt, "action", string_param(nullptr));
+        const char *ints[] = {"loops", "fps"};
+        for (int i = 0; i < 2; i++) {
+            cJSON *ip = cJSON_CreateObject();
+            cJSON_AddStringToObject(ip, "type", "integer");
+            cJSON_AddItemToObject(opt, ints[i], ip);
+        }
+        add_command(commands, "gnpe.stream",
+                    "Stream 80x160 video to the GNPE display HLS-style: "
+                    "url is an m3u8 playlist of GNPC segments (<=90 "
+                    "frames each) on plain http/https hosting; the "
+                    "dongle pulls segments into a ring buffer and "
+                    "plays while prefetching. Playlist with "
+                    "#EXT-X-ENDLIST is VOD (loops default 1, "
+                    "0=forever); without it, live: new segments keep "
+                    "playing until action=stop. fps 0=segment header. "
+                    "action=status reports progress. Display only.",
+                    nullptr, opt);
     }
 #endif
 #if CONFIG_HOMEHUB_TUNNEL && !CONFIG_MUSE_GADGET_BLE_STANDALONE
