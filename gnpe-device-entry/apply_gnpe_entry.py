@@ -301,7 +301,10 @@ edit("esp32/main/app.c",
             gnpe_face_fetch_status(status, sizeof(status));
             cJSON *result = cJSON_CreateObject();
             cJSON_AddBoolToObject(result, "ok", true);
-            cJSON_AddStringToObject(result, "status", status);
+            /* payload, not a bare field: wrap_result_json forwards
+             * only ok/payload/error and drops everything else. */
+            cJSON *payload = cJSON_AddObjectToObject(result, "payload");
+            cJSON_AddStringToObject(payload, "status", status);
             return result;
         }
         cJSON *url = params ? cJSON_GetObjectItem(params, "url") : NULL;
@@ -322,7 +325,8 @@ edit("esp32/main/app.c",
         }
         cJSON *result = cJSON_CreateObject();
         cJSON_AddBoolToObject(result, "ok", true);
-        cJSON_AddStringToObject(result, "status", "fetching");
+        cJSON *payload = cJSON_AddObjectToObject(result, "payload");
+        cJSON_AddStringToObject(payload, "status", "fetching");
         return result;
     }
 #endif
@@ -370,11 +374,13 @@ edit("esp32/main/app.c",
         const char *act = cJSON_IsString(action) && action->valuestring
                               ? action->valuestring : "";
         if (strcmp(act, "status") == 0) {
-            char status[80];
-            gnpe_face_stream_status(status, sizeof(status));
+            char diag[2048];
+            gnpe_face_diag_json(diag, sizeof(diag));
             cJSON *result = cJSON_CreateObject();
             cJSON_AddBoolToObject(result, "ok", true);
-            cJSON_AddStringToObject(result, "status", status);
+            /* payload_json is parsed into payload by
+             * wrap_result_json; a bare "status" field is dropped. */
+            cJSON_AddStringToObject(result, "payload_json", diag);
             return result;
         }
         if (strcmp(act, "stop") == 0) {
@@ -399,7 +405,8 @@ edit("esp32/main/app.c",
         }
         cJSON *result = cJSON_CreateObject();
         cJSON_AddBoolToObject(result, "ok", true);
-        cJSON_AddStringToObject(result, "status", "buffering");
+        cJSON *payload = cJSON_AddObjectToObject(result, "payload");
+        cJSON_AddStringToObject(payload, "status", "buffering");
         return result;
     }
 #endif
@@ -428,12 +435,171 @@ edit("esp32/main/noise_control.cpp",
                     "#EXT-X-ENDLIST is VOD (loops default 1, "
                     "0=forever); without it, live: new segments keep "
                     "playing until action=stop. fps 0=segment header. "
-                    "action=status reports progress. Display only.",
+                    "action=status reports diagnostics (status, SSID, "
+                    "channel, RSSI, rx KB/s, ring, underruns, heap). "
+                    "Display only.",
                     nullptr, opt);
     }
 #endif
 #if CONFIG_HOMEHUB_TUNNEL && !CONFIG_MUSE_GADGET_BLE_STANDALONE
     // Offered only where app.c handles it: a BLE-only gadget has no network to scan.""")
+
+# 7d. Serial-console Wi-Fi provisioning and stream control:
+# >wifi_add={...} / >wifi_list / >wifi_forget={...} and
+# >stream=<url> / >stream_stop / >stream_status on the wired
+# console, the same physical-access trust as >sdk_token=. The
+# parsing/saving lives in gnpe_face.c
+# (gnpe_serial_console_command); this only hooks the stock console
+# dispatch, guarded to this backend.
+edit("esp32/main/sdk_token_console.c",
+"""#include "sdk_token_console.h"
+""",
+"""#include "sdk_token_console.h"
+#if CONFIG_HOMEHUB_LED_BACKEND_GNPE_ST7735
+#include "gnpe_face.h"
+#endif
+""")
+edit("esp32/main/sdk_token_console.c",
+"""    if (proxy_command(line)) return true;
+""",
+"""    if (proxy_command(line)) return true;
+#if CONFIG_HOMEHUB_LED_BACKEND_GNPE_ST7735
+    if (gnpe_serial_console_command(line)) return true;
+#endif
+""")
+# No silent failures on this console: a '>' line nothing claimed
+# (a typo'd command) and a line too long for the reader both get
+# an answer in the same @<cmd> {"ok":false,"error":...} shape as
+# the GNPE commands. The line itself is never echoed back (it may
+# carry a token, a password or a signed URL).
+edit("esp32/main/sdk_token_console.c",
+"""    if (strncmp(line, COMMAND, strlen(COMMAND)) != 0) return false;
+""",
+"""    if (strncmp(line, COMMAND, strlen(COMMAND)) != 0) {
+#if CONFIG_HOMEHUB_LED_BACKEND_GNPE_ST7735 && !CONFIG_MUSE_WASM_APPS && !CONFIG_MUSE_AVATAR_SYNC
+        printf("@unknown {\\"ok\\":false,\\"error\\":\\"unknown_command\\"}\\n");
+        fflush(stdout);
+        return true;
+#else
+        return false;
+#endif
+    }
+""")
+edit("esp32/main/sdk_token_console.c",
+"""    if (!r->overflow && r->buf[0] == '>' && !muse_local_press_console(r->buf + 1)) sdk_token_console_command(r->buf + 1);
+""",
+"""    if (r->overflow && r->buf[0] == '>') {
+#if CONFIG_HOMEHUB_LED_BACKEND_GNPE_ST7735
+        printf("@unknown {\\"ok\\":false,\\"error\\":\\"line_too_long\\"}\\n");
+        fflush(stdout);
+#endif
+    } else if (!r->overflow && r->buf[0] == '>' && !muse_local_press_console(r->buf + 1)) sdk_token_console_command(r->buf + 1);
+""")
+
+# 7e. gnpe.status command: read-only stream/Wi-Fi diagnostics over
+# the tunnel (same payload as gnpe.stream action=status, usable
+# while idle too). The result envelope forwards only
+# ok/payload/error, so the diagnostics JSON rides in payload_json.
+edit("esp32/main/app.c",
+"""    char msg[128];
+    snprintf(msg, sizeof(msg), "unsupported command: %s", command);""",
+"""#if CONFIG_HOMEHUB_LED_BACKEND_GNPE_ST7735
+    if (strcmp(command, "gnpe.status") == 0) {
+        char diag[2048];
+        gnpe_face_diag_json(diag, sizeof(diag));
+        cJSON *result = cJSON_CreateObject();
+        cJSON_AddBoolToObject(result, "ok", true);
+        cJSON_AddStringToObject(result, "payload_json", diag);
+        return result;
+    }
+#endif
+    char msg[128];
+    snprintf(msg, sizeof(msg), "unsupported command: %s", command);""")
+edit("esp32/main/noise_control.cpp",
+"""#if CONFIG_HOMEHUB_TUNNEL && !CONFIG_MUSE_GADGET_BLE_STANDALONE
+    // Offered only where app.c handles it: a BLE-only gadget has no network to scan.""",
+"""#if CONFIG_HOMEHUB_LED_BACKEND_GNPE_ST7735
+    add_command(commands, "gnpe.status",
+                "Read-only GNPE diagnostics: stream status, connected "
+                "SSID, channel, RSSI dBm, recent rx KB/s, ring buffer "
+                "fill/minimum, underruns, prefetch slots, heap/PSRAM, "
+                "internal-RAM/DMA largest blocks, lwIP error "
+                "counters, uptime. Same payload as gnpe.stream action=status. "
+                "Display only; changes nothing.",
+                nullptr, nullptr);
+#endif
+#if CONFIG_HOMEHUB_TUNNEL && !CONFIG_MUSE_GADGET_BLE_STANDALONE
+    // Offered only where app.c handles it: a BLE-only gadget has no network to scan.""")
+
+# 7f. Join priority: the first saved network (the one wifi_connect
+# named, kept first in NVS) is joined whenever a scan hears it,
+# even when another saved network is stronger; only when it is out
+# of range or its join fails does the strongest saved network in
+# range take over, and that fallback join does not replace the
+# priority (the list order is the person's choice, not a record of
+# the last join). Measured 2026-12-31: wifi_connect back to the
+# home AP, reboot, and a nearby phone tethering AP won on RSSI.
+edit("esp32/main/app.c",
+"""// Joins saved network k. The one joined goes first in the list, so it's tried
+// first next time and its channel is the one saved. hidden: 1 or 0 when the""",
+"""// Joins saved network k. The list order is the join priority (the first
+// network is the one chosen, e.g. by wifi_connect), so a fallback join of
+// another network does not move it first; only what the join learned (its
+// kind, whether it is hidden) is saved, and the priority is restored after
+// that save. hidden: 1 or 0 when the""")
+edit("esp32/main/app.c",
+"""    if ((k > 0 || now_hidden != net->hidden || learned || now_auth != net->auth)
+        && !wifi_known_remember(net->ssid, net->password, now_auth, hidden < 0 ? -1 : now_hidden)) {
+        ESP_LOGW(TAG, "failed to move %s first among the saved networks",
+                 net->ssid);
+    }""",
+"""    if ((now_hidden != net->hidden || learned || now_auth != net->auth)
+        && wifi_known_remember(net->ssid, net->password, now_auth, hidden < 0 ? -1 : now_hidden)) {
+        // Saving moved it first; put the priority network back first.
+        const wifi_known_net_t *first = &list->nets[0];
+        if (k > 0 && !wifi_known_remember(first->ssid, first->password,
+                                          first->auth, -1)) {
+            ESP_LOGW(TAG, "failed to restore %s first among the saved networks",
+                     first->ssid);
+        }
+    }""")
+edit("esp32/main/app.c",
+"""// Joins whichever saved network is in range: the first on its saved channel
+// if it's there, else the ones a scan shows, strongest first, then any hidden""",
+"""// Joins whichever saved network is in range: the first (the join priority)
+// whenever it is heard, however weak another saved network's signal is
+// beside it, else the ones a scan shows, strongest first, then any hidden""")
+edit("esp32/main/app.c",
+"""        if (n > 0 && seen[0].rssi >= WIFI_QUICK_MIN_RSSI) {""",
+"""        if (n > 0) {
+            // Heard on its saved channel: the priority network joins
+            // without a full scan, at any RSSI. A failed join falls
+            // through to the scan and its strongest fallback below.""")
+edit("esp32/main/app.c",
+"""            // The strongest saved network in the scan not yet tried.
+            int best = -1;
+            int left = 0;
+            for (int i = 0; i < n; i++) {
+                int k = find_saved_network(list, seen[i].ssid);
+                if (k < 0 || tried[k]) continue;
+                left++;
+                if (best < 0 || seen[i].rssi > seen[best].rssi) best = i;
+            }""",
+"""            // The priority network (first saved) if the scan heard it
+            // and it is not yet tried, at any RSSI; else the strongest
+            // saved network in the scan not yet tried.
+            int best = -1;
+            int left = 0;
+            for (int i = 0; i < n; i++) {
+                int k = find_saved_network(list, seen[i].ssid);
+                if (k < 0 || tried[k]) continue;
+                left++;
+                if (best < 0) { best = i; continue; }
+                int bk = find_saved_network(list, seen[best].ssid);
+                if (k == 0 && bk != 0) best = i;
+                else if ((k == 0) == (bk == 0)
+                         && seen[i].rssi > seen[best].rssi) best = i;
+            }""")
 
 # 8. Stored-secret obfuscation (NOT encryption): the SDK token and Wi-Fi
 # passwords are XORed with a keystream derived from the device MAC and a

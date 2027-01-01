@@ -43,3 +43,56 @@ void gnpe_face_fetch_status(char *out, size_t cap);
 bool gnpe_face_stream(const char *url, int loops, int fps_override);
 void gnpe_face_stream_status(char *out, size_t cap);
 void gnpe_face_stream_stop(void);
+bool gnpe_face_stream_playing(void);
+/* Why the last gnpe_face_stream() refused: "invalid_url",
+ * "invalid_loops", "invalid_fps", "busy" or "memory". */
+const char *gnpe_face_stream_start_error(void);
+
+/* Stream/Wi-Fi diagnostics as one JSON object string, for the tunnel
+ * (gnpe.status, and gnpe.stream action=status): stream status,
+ * connected SSID/channel/RSSI, recent rx rate, ring fill/minimum,
+ * underruns, prefetch slots, heap/PSRAM, internal-RAM/DMA largest
+ * blocks, lwIP error counters, uptime. Read-only; carries no
+ * password, token or URL. Truncated safely if cap is too small
+ * (callers use 2048). */
+void gnpe_face_diag_json(char *out, size_t cap);
+
+/* Serial-console Wi-Fi provisioning (physical access only, like the
+ * >sdk_token= command): one line after the leading '>', either
+ *   wifi_add={"ssid":"...","password":"..."}   (password may be ""
+ *     for an open network; optional "hidden":true, optional
+ *     "auth":"psk"|"sae"|"open"|"owe" to pin the kind)
+ *   wifi_list                                    (SSIDs only)
+ *   wifi_forget={"ssid":"..."}
+ *   wifi_connect={"ssid":"..."}
+ * Every answer is one line, @<cmd> {"ok":true,...} or
+ * @<cmd> {"ok":false,"error":"<reason>",...} -- failures included,
+ * nothing fails silently (unknown wifi_/stream_ words answer
+ * unknown_command here; anything else is the stock dispatch's,
+ * whose fallback answers @unknown). Passwords are never printed
+ * or logged. Saving only: the
+ * current connection is not dropped, the new network is used from
+ * the next join (disconnect, reboot, or a join scan that finds it).
+ * wifi_connect instead names a saved network to be on now: it moves
+ * first in the saved list (the join priority, kept in NVS across
+ * reboots) and is joined at once, dropping another AP's connection.
+ * A priority, not a pin: if it is off, the join fails and the
+ * dongle rejoins the AP it was on, the named network staying
+ * first for the next boot.
+ * Returns true when the line was one of these commands.
+ *
+ * The same entry also takes stream control, no tunnel needed:
+ *   stream=<playlist URL>          (loops forever)
+ *   stream={"url":"...","loops":0,"fps":0}
+ *   stream_save={"name":"doom","url":"https://..."}
+ *   stream=doom                    (a saved preset, by name)
+ *   stream={"name":"doom","loops":0,"fps":0}
+ *   stream_list                    (names only)
+ *   stream_forget={"name":"doom"}
+ *   stream_stop
+ *   stream_status
+ * Presets: at most 8, names 1..16 of [A-Za-z0-9_-], kept in NVS
+ * with the URL obfuscated like a Wi-Fi password. The URL is
+ * validated on save and on play, and is never echoed back or
+ * logged by the firmware. */
+bool gnpe_serial_console_command(const char *line);

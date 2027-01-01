@@ -13,12 +13,15 @@
  * no library code is copied. Sprite/palette layers, if added, sit
  * above this full-screen transfer. */
 #include "gnpe_face.h"
+#include "cJSON.h"
+#include "config_store.h"   /* stream presets in NVS, obfuscated */
 #include "identity.h"
 #include "link_pairing.h"
 #include "noise_control.h"
 #include "noise_tunnel.h"
 #include "pixel_font.h"
 #include "tunnel_netif.h"
+#include "wifi_known.h"
 #include "wifi_mgr.h"
 
 #include <stdarg.h>
@@ -37,6 +40,7 @@
 #include "gnpe_h3.h"  /* 78/esp-http3 (Apache-2.0) QUIC/HTTP/3 wrapper */
 #include <time.h>
 #include "esp_log.h"
+#include "esp_system.h"
 #include "esp_netif_sntp.h"
 #include "esp_sntp.h"
 #include "esp_timer.h"
@@ -46,6 +50,17 @@
 #include "freertos/task.h"
 
 static const char *TAG = "gnpe.face";
+
+/* fast_gcm table placement is set in gnpe_face_init (PSRAM tables,
+ * internal RAM kept for QUIC/tunnel); lwIP error counters feed the
+ * gnpe.status diagnostics when CONFIG_LWIP_STATS is on. */
+#include "sdkconfig.h"
+#if CONFIG_HOMEHUB_FAST_GCM
+#include "fast_gcm.h"
+#endif
+#if CONFIG_LWIP_STATS
+#include "lwip/stats.h"
+#endif
 
 #if GNPE_H3_DIAG
 /* Diagnostic checkpoints (see gnpe_h3.h). RTC no-init memory
@@ -668,6 +683,12 @@ static struct {
     int64_t last_log_us;
     uint32_t last_log_rx;
     int ring_min;                     /* since last log */
+    /* Snapshot of the last 2s window, for gnpe_face_diag_json(). */
+    int last_rx_kbps;
+    int snap_ring_min;
+    int snap_ready, snap_down, snap_need;
+    unsigned snap_buffered_kb;
+    int64_t snap_us;                  /* when the snapshot was taken */
 } s_stat;
 /* Connection is going away: in-flight prefetches die with it and go
  * back to sequential fetch; completed (READY) bodies survive. */
@@ -1271,7 +1292,120 @@ void gnpe_face_stream_status(char *out, size_t cap)
 {
     if (out && cap) snprintf(out, cap, "%s", s_stream_status);
 }
+
+/* Diagnostics snapshot for the tunnel. The result envelope only
+ * forwards ok/payload/error (noise_control.cpp wrap_result_json),
+ * so callers put this string in payload_json; a plain "status"
+ * field on the result is silently dropped. Counters are written by
+ * the stream producer task; aligned 32-bit reads here can at worst
+ * show a value one update stale, which is fine for diagnostics. */
+void gnpe_face_diag_json(char *out, size_t cap)
+{
+    if (!out || !cap) return;
+    snprintf(out, cap, "{\"status\":\"%s\"}", s_stream_status);
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return;
+    int64_t now = esp_timer_get_time();
+    cJSON_AddStringToObject(root, "status", s_stream_status);
+    cJSON_AddStringToObject(root, "fetch_status", s_fetch_status);
+    cJSON_AddBoolToObject(root, "playing",
+                          atomic_load(&s_stream_playing) != 0);
+    wifi_ap_record_t ap;
+    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+        cJSON_AddBoolToObject(root, "wifi_connected", true);
+        cJSON_AddStringToObject(root, "ssid", (const char *)ap.ssid);
+        cJSON_AddNumberToObject(root, "channel", ap.primary);
+        cJSON_AddNumberToObject(root, "rssi_dbm", ap.rssi);
+    } else {
+        cJSON_AddBoolToObject(root, "wifi_connected", false);
+    }
+    cJSON_AddNumberToObject(root, "rx_kbps", s_stat.last_rx_kbps);
+    cJSON_AddNumberToObject(root, "rx_bytes_total", s_stat.rx_bytes);
+    cJSON_AddNumberToObject(root, "rx_idle_ms",
+        s_stat.last_data_us ? (double)((now - s_stat.last_data_us) / 1000)
+                            : -1);
+    cJSON_AddNumberToObject(root, "ring_frames",
+        atomic_load(&s_ring_head) - atomic_load(&s_ring_tail));
+    cJSON_AddNumberToObject(root, "ring_capacity", STREAM_RING_FRAMES);
+    cJSON_AddNumberToObject(root, "ring_min_recent", s_stat.snap_ring_min);
+    cJSON_AddNumberToObject(root, "underruns",
+                            atomic_load(&s_stream_underruns));
+    cJSON_AddNumberToObject(root, "slots_ready", s_stat.snap_ready);
+    cJSON_AddNumberToObject(root, "slots_downloading", s_stat.snap_down);
+    cJSON_AddNumberToObject(root, "slots_need_seq", s_stat.snap_need);
+    cJSON_AddNumberToObject(root, "buffered_kb", s_stat.snap_buffered_kb);
+    cJSON_AddNumberToObject(root, "overflows", s_stat.overflows);
+    cJSON_AddNumberToObject(root, "conn_lost", s_stat.conn_lost);
+    cJSON_AddNumberToObject(root, "submits", s_stat.submits);
+    cJSON_AddNumberToObject(root, "submit_fails", s_stat.submit_fails);
+    cJSON_AddNumberToObject(root, "diag_age_ms",
+        s_stat.snap_us ? (double)((now - s_stat.snap_us) / 1000) : -1);
+    cJSON_AddNumberToObject(root, "heap_free_kb",
+        (double)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
+    cJSON_AddNumberToObject(root, "heap_min_kb",
+        (double)(esp_get_minimum_free_heap_size() / 1024));
+    cJSON_AddNumberToObject(root, "psram_free_kb",
+        (double)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
+    cJSON_AddNumberToObject(root, "psram_largest_kb",
+        (double)(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) /
+                 1024));
+    /* Internal-RAM/DMA diagnostics: heap_free_kb alone hides
+     * whether the largest contiguous / DMA-capable block or the
+     * lwIP pools run out first during QUIC streaming (Socket
+     * send failed 12 / PSA -132 were the symptoms that added
+     * these). All sizes in KB. */
+    cJSON_AddNumberToObject(root, "int_largest_kb",
+        (double)(heap_caps_get_largest_free_block(
+                     MALLOC_CAP_INTERNAL) / 1024));
+    cJSON_AddNumberToObject(root, "int_min_kb",
+        (double)(heap_caps_get_minimum_free_size(
+                     MALLOC_CAP_INTERNAL) / 1024));
+    cJSON_AddNumberToObject(root, "dma_free_kb",
+        (double)(heap_caps_get_free_size(MALLOC_CAP_DMA) / 1024));
+    cJSON_AddNumberToObject(root, "dma_largest_kb",
+        (double)(heap_caps_get_largest_free_block(MALLOC_CAP_DMA) /
+                 1024));
+#if CONFIG_LWIP_STATS
+    /* No lwip_stats.mem here: ESP lwIP uses libc malloc, so
+     * MEM_STATS is off; ip/link memerr+drop are the pool
+     * exhaustion signals available. */
+    cJSON_AddNumberToObject(root, "lwip_ip_memerr",
+                            lwip_stats.ip.memerr);
+    cJSON_AddNumberToObject(root, "lwip_ip_drop",
+                            lwip_stats.ip.drop);
+    cJSON_AddNumberToObject(root, "lwip_link_memerr",
+                            lwip_stats.link.memerr);
+    cJSON_AddNumberToObject(root, "lwip_link_drop",
+                            lwip_stats.link.drop);
+    cJSON_AddNumberToObject(root, "lwip_udp_memerr",
+                            lwip_stats.udp.memerr);
+    cJSON_AddNumberToObject(root, "lwip_udp_drop",
+                            lwip_stats.udp.drop);
+    cJSON_AddNumberToObject(root, "lwip_udp_err",
+                            lwip_stats.udp.err);
+#endif
+    cJSON_AddNumberToObject(root, "uptime_s",
+                            (double)(now / 1000000));
+    char *json = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (json) {
+        snprintf(out, cap, "%s", json);
+        cJSON_free(json);
+    }
+}
 void gnpe_face_stream_stop(void) { stream_stop_internal(); }
+bool gnpe_face_stream_playing(void)
+{
+    return atomic_load(&s_stream_playing) != 0
+        || atomic_load(&s_fetch_busy) != 0;
+}
+/* Why the last gnpe_face_stream() refused to start, as a short
+ * code for the serial console's error answer. */
+static const char *s_stream_start_error = "invalid_url";
+const char *gnpe_face_stream_start_error(void)
+{
+    return s_stream_start_error;
+}
 
 typedef struct {
     char url[FETCH_URL_MAX + 1];
@@ -1337,6 +1471,14 @@ static void stream_stats_log(stream_job_t *job)
                         1024),
              (unsigned)(heap_caps_get_largest_free_block(
                             MALLOC_CAP_SPIRAM) / 1024));
+    s_stat.last_rx_kbps =
+        (int)(dt > 0 ? (uint64_t)rx * 1000000 / dt / 1024 : 0);
+    s_stat.snap_ring_min = s_stat.ring_min;
+    s_stat.snap_ready = ready;
+    s_stat.snap_down = down;
+    s_stat.snap_need = need;
+    s_stat.snap_buffered_kb = (unsigned)(buffered / 1024);
+    s_stat.snap_us = now;
     s_stat.last_log_us = now;
     s_stat.last_log_rx = s_stat.rx_bytes;
     s_stat.ring_min = ring;
@@ -2214,21 +2356,37 @@ static void stream_task(void *arg)
 bool gnpe_face_stream(const char *url, int loops, int fps_override)
 {
     bool is_https = false;
-    if (!fetch_url_valid(url, &is_https)) return false;
-    if (loops < 0 || loops > 1000) return false;
-    if (fps_override < 0 || fps_override > 60) return false;
+    if (!fetch_url_valid(url, &is_https)) {
+        s_stream_start_error = "invalid_url";
+        return false;
+    }
+    if (loops < 0 || loops > 1000) {
+        s_stream_start_error = "invalid_loops";
+        return false;
+    }
+    if (fps_override < 0 || fps_override > 60) {
+        s_stream_start_error = "invalid_fps";
+        return false;
+    }
     if (!s_ring)
         s_ring = heap_caps_malloc((size_t)STREAM_RING_FRAMES * FB_BYTES,
                                   MALLOC_CAP_SPIRAM);
-    if (!s_ring) return false;
+    if (!s_ring) {
+        s_stream_start_error = "memory";
+        return false;
+    }
     stream_job_t *job = calloc(1, sizeof(*job));
-    if (!job) return false;
+    if (!job) {
+        s_stream_start_error = "memory";
+        return false;
+    }
     snprintf(job->url, sizeof(job->url), "%s", url);
     job->is_https = is_https;
     job->loops = loops;
     job->fps_override = fps_override;
     int expected = 0;
     if (!atomic_compare_exchange_strong(&s_fetch_busy, &expected, 1)) {
+        s_stream_start_error = "busy";
         free(job);
         return false;
     }
@@ -2259,6 +2417,7 @@ bool gnpe_face_stream(const char *url, int loops, int fps_override)
     stream_set_status("buffering");
     atomic_store(&s_stream_playing, 1);
     if (xTaskCreate(stream_task, "gnpe_stream", 16384, job, 3, NULL) != pdPASS) {
+        s_stream_start_error = "memory";
         atomic_store(&s_stream_playing, 0);
         atomic_store(&s_fetch_busy, 0);
         stream_set_status("error: no task");
@@ -2544,6 +2703,23 @@ static void face_task(void *arg)
 
 void gnpe_face_init(void)
 {
+#if CONFIG_HOMEHUB_FAST_GCM
+    /* Keep the 8-bit GHASH tables (up to four 4 KB tables,
+     * 16 KB) in PSRAM instead of internal RAM. Measured on
+     * device 2027-01-01: fast_gcm beats the IDF path (QUIC
+     * packet protection 0.55 vs 0.80 us/B with internal tables,
+     * 0.581 us/B with PSRAM tables) but its ~19 KB internal-RAM
+     * residency surfaced ENOMEM (Socket send failed 12) /
+     * PSA -132 during QUIC streaming, so internal RAM is kept
+     * for QUIC/tunnel and the tables live in PSRAM (~3.3 KB
+     * internal left: the 2 KB staging bounce and per-key
+     * state). Mode switches do not free the tables, so this
+     * must be set before the first GCM operation allocates
+     * them; gnpe_face_init runs from led_status init, before
+     * Wi-Fi/TLS/Noise traffic, and the call also drops any
+     * cached tables, so it is safe here. */
+    fast_gcm_set_table_psram(true);
+#endif
     gnpe_h3ck_boot_report();          /* diag: prev boot's last CK */
     gpio_config_t out = {.pin_bit_mask = (1ULL << PIN_DC) | (1ULL << PIN_RST) | (1ULL << PIN_CS),
                          .mode = GPIO_MODE_OUTPUT};
@@ -2594,4 +2770,795 @@ void gnpe_face_init(void)
     ESP_LOGI(TAG, "ST7735 face up (DMA double buffer, heap %uK)",
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
     xTaskCreate(face_task, "gnpe_face", 4096, NULL, 2, NULL);
+}
+
+/* ---- Serial-console Wi-Fi provisioning ------------------------------
+ * Physical access only, the same trust as >sdk_token=: whoever can
+ * type on the wired console can already replace the SDK token.
+ * Commands (after the leading '>', see gnpe_face.h):
+ *   wifi_add={"ssid":"...","password":"..."}
+ *   wifi_list
+ *   wifi_forget={"ssid":"..."}
+ *   wifi_connect={"ssid":"..."}
+ * JSON, like the stock wifi_proxy= command, so SSIDs and passwords
+ * may contain spaces. Passwords are never printed or logged; the
+ * console line buffer is wiped by the stock reader after dispatch,
+ * and the job copy below is zeroized after use.
+ *
+ * Saving is the person's own change, with the same semantics as
+ * the Settings entry on Muse boards (app_wifi_set_credentials(),
+ * which this board's build does not compile): it ends any Wi-Fi
+ * trial, a secured network re-entered without a password keeps
+ * its saved password (never silently becomes open), and the kind
+ * is taken from the saved record or a scan that heard the AP
+ * (WPA3-only is saved as SAE), else PSK (WPA2-or-better). An
+ * explicit "auth" ("psk"/"sae"/"open"/"owe") pins the kind
+ * instead, for a WPA3-only hotspot added while it is off and no
+ * scan has heard it.
+ *
+ * The saved list holds at most WIFI_KNOWN_MAX (8) networks, most
+ * recently saved first; adding a ninth drops the oldest, and
+ * re-adding a saved SSID updates it and moves it first. Saving
+ * only: the current connection is not dropped. The new network is
+ * joined from the next join on (a disconnect, a reboot, or a join
+ * scan that finds it), so a tethering SSID can be remembered ahead
+ * of time while the dongle stays on the home AP.
+ *
+ * wifi_connect names which saved network to be on: it moves that
+ * SSID first in the saved list -- the list order is the join
+ * priority, kept in NVS, so the choice survives a reboot -- and
+ * joins it now with wifi_mgr_connect() (app_wifi_join_saved() is
+ * not compiled in this board's build), dropping the current
+ * connection if it is on another AP. It is a priority, not a pin:
+ * if that AP is off the join fails and the dongle rejoins the AP
+ * it was on (when that one is saved too). At the next boot (and on
+ * reconnect) the first saved network joins whenever it is heard,
+ * even if another saved network is stronger; only when it is out
+ * of range or its join fails does the strongest saved network in
+ * range take over, and that fallback does not replace the
+ * priority. An SSID that is not saved is refused
+ * (wifi_add it first). Switching APs interrupts a running stream;
+ * its stall retry reconnects on the new network.
+ *
+ * The work runs on its own task: the console reader's stack is
+ * 4 KB, and the wifi_known NVS calls want an internal-RAM stack
+ * with more room than that. One command at a time. */
+static atomic_bool s_wifi_console_busy;
+
+typedef struct {
+    char ssid[WIFI_KNOWN_SSID_MAX + 1];
+    char password[WIFI_KNOWN_PASS_MAX + 1];
+    int auth;    /* wifi_known_auth_t, or -1 = let the app decide */
+    bool hidden;
+    bool forget;
+    bool list;
+    bool connect;
+    /* Stream presets (below): name + URL, or play-by-name. */
+    char preset_name[17];
+    char preset_url[FETCH_URL_MAX + 1];
+    int loops;
+    int fps;
+    bool stream_save;
+    bool stream_list;
+    bool stream_forget;
+    bool stream_play;
+} wifi_console_job_t;
+
+static void wifi_console_zero(void *p, size_t n)
+{
+    volatile uint8_t *v = p;
+    while (n--) *v++ = 0;
+}
+
+static int wifi_console_count(void)
+{
+    wifi_known_list_t *list = malloc(sizeof(*list));
+    if (!list) return -1;
+    int n = wifi_known_load(list);
+    wifi_known_wipe(list);
+    free(list);
+    return n;
+}
+
+/* Every console answer is one line: @<cmd> {"ok":true,...} or
+ * @<cmd> {"ok":false,"error":"<reason>",...}. No command fails
+ * silently. Even without memory for cJSON, the fallback line
+ * keeps that shape. */
+static void console_answer_fallback(const char *cmd)
+{
+    printf("@%s {\"ok\":false,\"error\":\"memory\"}\n", cmd);
+    fflush(stdout);
+}
+
+static void wifi_console_answer(const char *cmd, bool ok,
+                                const char *ssid, const char *auth,
+                                const char *error)
+{
+    cJSON *root = cJSON_CreateObject();
+    bool built = root && cJSON_AddBoolToObject(root, "ok", ok);
+    if (built && ssid) built = cJSON_AddStringToObject(root, "ssid", ssid);
+    if (built && auth) built = cJSON_AddStringToObject(root, "auth", auth);
+    if (built && !ok && error)
+        built = cJSON_AddStringToObject(root, "error", error);
+    if (built) built = cJSON_AddNumberToObject(root, "saved",
+                                                wifi_console_count());
+    char *text = built ? cJSON_PrintUnformatted(root) : NULL;
+    if (text) printf("@%s %s\n", cmd, text);
+    else console_answer_fallback(cmd);
+    cJSON_free(text);
+    cJSON_Delete(root);
+    fflush(stdout);
+}
+
+/* ---- Stream presets --------------------------------------------------
+ * Playlist URLs are long (and may be signed), so the console can
+ * remember them under a short name:
+ *   stream_save={"name":"doom","url":"https://..."}
+ *   stream=doom            (stream=<url> still works as before)
+ *   stream_list            (names only, never the URLs)
+ *   stream_forget={"name":"doom"}
+ * At most STREAM_PRESET_MAX presets, names 1..16 of [A-Za-z0-9_-].
+ * Stored as one JSON array in the "gnpe_streams" config key, each
+ * URL obfuscated (config_obfuscate_secret(), bound to the name)
+ * like a Wi-Fi password: a raw NVS dump does not show it. The key
+ * is not one config_store keeps across an owner change, so presets
+ * go with the pairing. URLs are validated on save with the same
+ * fetch_url_valid() as playback, and are never printed or logged.
+ * Saving a ninth distinct name is refused ("full"); re-saving a
+ * name replaces its URL. */
+#define STREAM_PRESET_MAX 8
+#define STREAM_PRESET_NAME_MAX 16
+#define STREAM_PRESET_KEY "gnpe_streams"
+
+typedef struct {
+    char name[STREAM_PRESET_NAME_MAX + 1];
+    char url[FETCH_URL_MAX + 1];   /* plaintext, RAM only */
+} stream_preset_t;
+
+static bool stream_preset_name_ok(const char *s)
+{
+    size_t n = s ? strlen(s) : 0;
+    if (n < 1 || n > STREAM_PRESET_NAME_MAX) return false;
+    for (size_t i = 0; i < n; i++) {
+        char c = s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+              || (c >= '0' && c <= '9') || c == '-' || c == '_'))
+            return false;
+    }
+    return true;
+}
+
+/* Loads the presets (URLs deobfuscated). Returns the count, 0 when
+ * none are saved, -1 without memory. Entries that don't parse or
+ * don't deobfuscate are skipped, never played. */
+static int stream_preset_load(stream_preset_t *out)
+{
+    /* 8 entries x (obfuscated 512-byte URL + name + JSON) < 6 KB. */
+    char *text = malloc(8192);
+    if (!text) return -1;
+    int count = 0;
+    if (config_get_str(STREAM_PRESET_KEY, text, 8192)) {
+        cJSON *root = cJSON_Parse(text);
+        if (cJSON_IsArray(root)) {
+            cJSON *item;
+            cJSON_ArrayForEach(item, root) {
+                if (count >= STREAM_PRESET_MAX) break;
+                cJSON *n = cJSON_GetObjectItemCaseSensitive(item, "n");
+                cJSON *u = cJSON_GetObjectItemCaseSensitive(item, "u");
+                if (!cJSON_IsString(n) || !cJSON_IsString(u)
+                    || !stream_preset_name_ok(n->valuestring))
+                    continue;
+                char context[STREAM_PRESET_NAME_MAX + 16];
+                snprintf(context, sizeof(context), "gnpe:stream:%s",
+                         n->valuestring);
+                if (!config_deobfuscate_secret(context, u->valuestring,
+                                               out[count].url,
+                                               sizeof(out[count].url)))
+                    continue;
+                snprintf(out[count].name, sizeof(out[count].name),
+                         "%s", n->valuestring);
+                count++;
+            }
+        }
+        cJSON_Delete(root);
+    }
+    wifi_console_zero(text, strlen(text));
+    free(text);
+    return count;
+}
+
+static bool stream_preset_store(const stream_preset_t *list, int count)
+{
+    if (count == 0) return config_erase_key(STREAM_PRESET_KEY);
+    cJSON *root = cJSON_CreateArray();
+    bool built = root != NULL;
+    for (int i = 0; built && i < count; i++) {
+        char context[STREAM_PRESET_NAME_MAX + 16];
+        snprintf(context, sizeof(context), "gnpe:stream:%s",
+                 list[i].name);
+        char *stored = config_obfuscate_secret(context, list[i].url);
+        cJSON *item = cJSON_CreateObject();
+        built = item && stored
+            && cJSON_AddStringToObject(item, "n", list[i].name)
+            && cJSON_AddStringToObject(item, "u", stored)
+            && cJSON_AddItemToArray(root, item);
+        if (!built) cJSON_Delete(item);
+        if (stored) {
+            wifi_console_zero(stored, strlen(stored));
+            free(stored);
+        }
+    }
+    char *text = built ? cJSON_PrintUnformatted(root) : NULL;
+    bool ok = text && config_set_str(STREAM_PRESET_KEY, text);
+    if (text) {
+        wifi_console_zero(text, strlen(text));
+        cJSON_free(text);
+    }
+    cJSON_Delete(root);
+    return ok;
+}
+
+static void stream_preset_answer(const char *cmd, bool ok,
+                                 const char *name, const char *error,
+                                 int saved)
+{
+    cJSON *root = cJSON_CreateObject();
+    bool built = root && cJSON_AddBoolToObject(root, "ok", ok);
+    if (built && name) built = cJSON_AddStringToObject(root, "name", name);
+    if (built && !ok && error)
+        built = cJSON_AddStringToObject(root, "error", error);
+    if (built && saved >= 0)
+        built = cJSON_AddNumberToObject(root, "saved", saved);
+    char *text = built ? cJSON_PrintUnformatted(root) : NULL;
+    if (text) printf("@%s %s\n", cmd, text);
+    else console_answer_fallback(cmd);
+    cJSON_free(text);
+    cJSON_Delete(root);
+    fflush(stdout);
+}
+
+static void wifi_console_task(void *arg)
+{
+    wifi_console_job_t *job = arg;
+    if (job->stream_save || job->stream_list || job->stream_forget
+        || job->stream_play) {
+        stream_preset_t *list =
+            malloc(STREAM_PRESET_MAX * sizeof(*list));
+        int n = list ? stream_preset_load(list) : -1;
+        if (job->stream_list) {
+            cJSON *root = cJSON_CreateObject();
+            bool built = root && cJSON_AddBoolToObject(root, "ok", n >= 0);
+            if (built && n < 0)
+                built = cJSON_AddStringToObject(root, "error", "memory");
+            cJSON *names = built
+                ? cJSON_AddArrayToObject(root, "presets") : NULL;
+            built = names != NULL;
+            for (int i = 0; built && i < n; i++)
+                built = cJSON_AddItemToArray(
+                    names, cJSON_CreateString(list[i].name));
+            char *text = built ? cJSON_PrintUnformatted(root) : NULL;
+            if (text) printf("@stream_list %s\n", text);
+            else console_answer_fallback("stream_list");
+            cJSON_free(text);
+            cJSON_Delete(root);
+            fflush(stdout);
+        } else if (n < 0) {
+            stream_preset_answer(job->stream_save ? "stream_save"
+                                 : job->stream_forget ? "stream_forget"
+                                                      : "stream",
+                                 false, job->preset_name, "memory", -1);
+        } else if (job->stream_play) {
+            const char *url = NULL;
+            for (int i = 0; i < n && !url; i++)
+                if (!strcmp(list[i].name, job->preset_name))
+                    url = list[i].url;
+            if (!url) {
+                printf("@stream {\"ok\":false,\"error\":\"not_saved\"}\n");
+            } else if (gnpe_face_stream(url, job->loops, job->fps)) {
+                printf("@stream {\"ok\":true}\n");
+            } else {
+                printf("@stream {\"ok\":false,\"error\":\"%s\"}\n",
+                       gnpe_face_stream_start_error());
+            }
+            fflush(stdout);
+        } else if (job->stream_forget) {
+            int at = -1;
+            for (int i = 0; i < n && at < 0; i++)
+                if (!strcmp(list[i].name, job->preset_name)) at = i;
+            if (at < 0) {
+                stream_preset_answer("stream_forget", false,
+                                     job->preset_name, "not_saved", n);
+            } else {
+                memmove(&list[at], &list[at + 1],
+                        (n - at - 1) * sizeof(*list));
+                bool ok = stream_preset_store(list, n - 1);
+                ESP_LOGI(TAG, "stream_forget %s: %s", job->preset_name,
+                         ok ? "forgotten" : "failed");
+                stream_preset_answer("stream_forget", ok,
+                                     job->preset_name,
+                                     ok ? NULL : "storage",
+                                     ok ? n - 1 : n);
+            }
+        } else {   /* stream_save */
+            int at = -1;
+            for (int i = 0; i < n && at < 0; i++)
+                if (!strcmp(list[i].name, job->preset_name)) at = i;
+            if (at < 0 && n >= STREAM_PRESET_MAX) {
+                stream_preset_answer("stream_save", false,
+                                     job->preset_name, "full", n);
+            } else {
+                if (at < 0) at = n++;
+                snprintf(list[at].name, sizeof(list[at].name), "%s",
+                         job->preset_name);
+                snprintf(list[at].url, sizeof(list[at].url), "%s",
+                         job->preset_url);
+                bool ok = stream_preset_store(list, n);
+                /* Name only; the URL is never logged. */
+                ESP_LOGI(TAG, "stream_save %s: %s", job->preset_name,
+                         ok ? "saved" : "failed");
+                stream_preset_answer("stream_save", ok,
+                                     job->preset_name,
+                                     ok ? NULL : "storage", n);
+            }
+        }
+        if (list) {
+            wifi_console_zero(list, STREAM_PRESET_MAX * sizeof(*list));
+            free(list);
+        }
+    } else if (job->list) {
+        wifi_known_list_t *list = malloc(sizeof(*list));
+        int n = list ? wifi_known_load(list) : -1;
+        cJSON *root = cJSON_CreateObject();
+        bool built = root && cJSON_AddBoolToObject(root, "ok", n >= 0);
+        if (built && n < 0)
+            built = cJSON_AddStringToObject(root, "error", "memory");
+        cJSON *nets = built
+            ? cJSON_AddArrayToObject(root, "networks") : NULL;
+        built = nets != NULL;
+        for (int i = 0; built && i < n; i++) {
+            cJSON *net = cJSON_CreateObject();
+            const char *auth = wifi_known_auth_name(list->nets[i].auth);
+            built = net
+                && cJSON_AddStringToObject(net, "ssid",
+                                           list->nets[i].ssid)
+                && cJSON_AddStringToObject(net, "auth",
+                                           auth ? auth : "unknown")
+                && cJSON_AddBoolToObject(net, "hidden",
+                                         list->nets[i].hidden)
+                && cJSON_AddItemToArray(nets, net);
+            if (!built) cJSON_Delete(net);
+        }
+        char *text = built ? cJSON_PrintUnformatted(root) : NULL;
+        if (text) printf("@wifi_list %s\n", text);
+        else console_answer_fallback("wifi_list");
+        cJSON_free(text);
+        cJSON_Delete(root);
+        if (list) { wifi_known_wipe(list); free(list); }
+        fflush(stdout);
+    } else if (job->connect) {
+        /* Move the named saved network first (the join priority,
+         * kept in NVS) and join it now. See the block comment. */
+        wifi_known_list_t *list = wifi_known_snapshot();
+        const wifi_known_net_t *found = NULL;
+        for (int i = 0; list && i < list->count && !found; i++)
+            if (!strcmp(list->nets[i].ssid, job->ssid))
+                found = &list->nets[i];
+        if (!list) {
+            wifi_console_answer("wifi_connect", false, job->ssid, NULL,
+                                "memory");
+        } else if (!found) {
+            ESP_LOGI(TAG, "wifi_connect %s: not saved", job->ssid);
+            wifi_console_answer("wifi_connect", false, job->ssid, NULL,
+                                "not_saved");
+        } else {
+            char pass[WIFI_KNOWN_PASS_MAX + 1];
+            snprintf(pass, sizeof(pass), "%s", found->password);
+            wifi_known_auth_t auth = found->auth;
+            int visibility = found->hidden ? 1
+                             : found->hidden_unknown
+                                   ? WIFI_KNOWN_HIDDEN_UNKNOWN
+                                   : 0;
+            /* Where to go back to if the join fails: the AP it is
+             * on now, when that one is saved too. */
+            char back_ssid[WIFI_KNOWN_SSID_MAX + 1] = "";
+            char back_pass[WIFI_KNOWN_PASS_MAX + 1] = "";
+            wifi_known_auth_t back_auth = WIFI_KNOWN_AUTH_UNKNOWN;
+            bool have_back = wifi_mgr_connected_ssid(
+                                 back_ssid, sizeof(back_ssid))
+                && strcmp(back_ssid, job->ssid) != 0;
+            if (have_back) {
+                have_back = false;
+                for (int i = 0; i < list->count; i++) {
+                    if (!strcmp(list->nets[i].ssid, back_ssid)) {
+                        snprintf(back_pass, sizeof(back_pass), "%s",
+                                 list->nets[i].password);
+                        back_auth = list->nets[i].auth;
+                        have_back = true;
+                    }
+                }
+            }
+            wifi_known_drop(list);
+            list = NULL;
+            /* Same record, moved first; the proxy is kept (the kind
+             * and password are unchanged). Refused when the saved
+             * kind and password don't go together. */
+            bool ok = wifi_known_remember(job->ssid, pass, auth,
+                                          visibility);
+            if (ok) (void)wifi_known_trial_end();
+            char current[WIFI_KNOWN_SSID_MAX + 1] = "";
+            bool joined = ok
+                && wifi_mgr_connected_ssid(current, sizeof(current))
+                && !strcmp(current, job->ssid);
+            const char *error = ok ? "join_failed" : "unsupported";
+            if (ok && !joined) {
+                joined = wifi_mgr_connect(job->ssid, pass, auth, 20000);
+                if (!joined && have_back) {
+                    /* The target is off or refused us: go back to
+                     * the AP we were on rather than sit offline.
+                     * The target stays first in the saved list. */
+                    ESP_LOGI(TAG, "wifi_connect %s failed, rejoining %s",
+                             job->ssid, back_ssid);
+                    (void)wifi_mgr_connect(back_ssid, back_pass,
+                                           back_auth, 20000);
+                }
+            }
+            wifi_console_zero(pass, sizeof(pass));
+            wifi_console_zero(back_pass, sizeof(back_pass));
+            /* SSID only; the password is never logged. */
+            ESP_LOGI(TAG, "wifi_connect %s: %s", job->ssid,
+                     joined ? "joined" : error);
+            wifi_console_answer("wifi_connect", joined, job->ssid,
+                                NULL, error);
+        }
+        wifi_known_drop(list);
+    } else if (job->forget) {
+        bool saved_there = false;
+        wifi_known_auth_t saved = WIFI_KNOWN_AUTH_UNKNOWN;
+        bool readable = wifi_known_lookup(job->ssid, &saved_there,
+                                          &saved);
+        bool ok = readable && saved_there
+            && wifi_known_forget(job->ssid);
+        const char *error = !readable ? "storage"
+                            : !saved_there ? "not_saved" : "storage";
+        ESP_LOGI(TAG, "wifi_forget %s: %s", job->ssid,
+                 ok ? "forgotten" : error);
+        wifi_console_answer("wifi_forget", ok, job->ssid, NULL, error);
+    } else {
+        /* The person's own change, app_wifi_set_credentials()
+         * semantics (see the block comment above). */
+        bool saved_there = false;
+        wifi_known_auth_t saved = WIFI_KNOWN_AUTH_UNKNOWN;
+        bool ok = wifi_known_lookup(job->ssid, &saved_there, &saved);
+        const char *error = "storage";
+        const char *pass = job->password;
+        char kept[WIFI_KNOWN_PASS_MAX + 1] = "";
+        if (ok && !pass[0] && saved_there
+            && saved == WIFI_KNOWN_AUTH_UNKNOWN && job->auth < 0)
+            { ok = false; error = "unsupported"; }
+            /* a kind this build can't name: left as is */
+        if (ok && !pass[0] && saved_there
+            && (saved == WIFI_KNOWN_AUTH_PSK
+                || saved == WIFI_KNOWN_AUTH_SAE)) {
+            /* Re-entered without a password: keep the saved one and
+             * its kind, never save it open. Read the whole list so
+             * an unreadable password never passes for none. */
+            wifi_known_list_t *list = wifi_known_snapshot();
+            bool listed = false;
+            for (int i = 0; list && i < list->count && !listed; i++) {
+                listed = !strcmp(list->nets[i].ssid, job->ssid);
+                if (listed)
+                    snprintf(kept, sizeof(kept), "%s",
+                             list->nets[i].password);
+            }
+            wifi_known_drop(list);
+            ok = listed && kept[0];
+            if (ok) {
+                pass = kept;
+                if (job->auth < 0) job->auth = (int)saved;
+            }
+        }
+        if (ok && job->auth < 0) {
+            wifi_known_auth_t heard =
+                wifi_mgr_heard_network_auth(job->ssid, pass[0] != '\0');
+            job->auth = (int)(pass[0]
+                ? (saved == WIFI_KNOWN_AUTH_SAE
+                       || heard == WIFI_KNOWN_AUTH_SAE
+                       ? WIFI_KNOWN_AUTH_SAE : WIFI_KNOWN_AUTH_PSK)
+                : saved == WIFI_KNOWN_AUTH_OWE
+                      || heard == WIFI_KNOWN_AUTH_OWE
+                      ? WIFI_KNOWN_AUTH_OWE : WIFI_KNOWN_AUTH_OPEN);
+        }
+        if (ok) {
+            int visibility = job->hidden ? 1
+                             : saved_there ? -1
+                                           : WIFI_KNOWN_HIDDEN_UNKNOWN;
+            ok = wifi_known_remember(job->ssid, pass,
+                                     (wifi_known_auth_t)job->auth,
+                                     visibility);
+            if (ok) (void)wifi_known_trial_end();
+        }
+        wifi_console_zero(kept, sizeof(kept));
+        if (!ok) job->auth = -1;
+        /* SSID only; the password is never logged. */
+        ESP_LOGI(TAG, "wifi_add %s: %s", job->ssid,
+                 ok ? "saved" : "failed");
+        wifi_console_answer("wifi_add", ok, job->ssid,
+                            job->auth >= 0
+                                ? wifi_known_auth_name(
+                                      (wifi_known_auth_t)job->auth)
+                                : NULL,
+                            error);
+    }
+    wifi_console_zero(job, sizeof(*job));
+    free(job);
+    atomic_store(&s_wifi_console_busy, false);
+    vTaskDelete(NULL);
+}
+
+static bool wifi_console_text_ok(const char *s, size_t min, size_t max)
+{
+    size_t n = strlen(s);
+    if (n < min || n > max) return false;
+    for (size_t i = 0; i < n; i++)
+        if ((uint8_t)s[i] < 0x20 || (uint8_t)s[i] == 0x7f) return false;
+    return true;
+}
+
+/* Hands a job to the console task (one at a time), answering with
+ * an error line when it can't. Takes ownership either way. */
+static bool wifi_console_submit(wifi_console_job_t *job, const char *cmd)
+{
+    if (atomic_exchange(&s_wifi_console_busy, true)) {
+        printf("@%s {\"ok\":false,\"error\":\"busy\"}\n", cmd);
+        fflush(stdout);
+        wifi_console_zero(job, sizeof(*job));
+        free(job);
+        return true;
+    }
+    if (xTaskCreate(wifi_console_task, "gnpe_wifi_con", 8192, job, 3,
+                    NULL) != pdPASS) {
+        atomic_store(&s_wifi_console_busy, false);
+        console_answer_fallback(cmd);
+        fflush(stdout);
+        wifi_console_zero(job, sizeof(*job));
+        free(job);
+    }
+    return true;
+}
+
+bool gnpe_serial_console_command(const char *line)
+{
+    /* Stream control without the tunnel: the same gnpe_face_stream()
+     * the gnpe.stream command uses, URL validation included. The
+     * URL is never echoed or logged (it may be signed); the console
+     * line buffer is wiped by the stock reader after dispatch. */
+    if (!strcmp(line, "stream_stop")) {
+        bool was = gnpe_face_stream_playing();
+        gnpe_face_stream_stop();
+        if (was) printf("@stream_stop {\"ok\":true}\n");
+        else printf("@stream_stop {\"ok\":false,"
+                    "\"error\":\"not_playing\"}\n");
+        fflush(stdout);
+        return true;
+    }
+    if (!strcmp(line, "stream_status")) {
+        char status[128];
+        gnpe_face_stream_status(status, sizeof(status));
+        cJSON *root = cJSON_CreateObject();
+        bool built = root && cJSON_AddBoolToObject(root, "ok", true)
+            && cJSON_AddBoolToObject(root, "playing",
+                                     gnpe_face_stream_playing())
+            && cJSON_AddStringToObject(root, "status", status);
+        char *text = built ? cJSON_PrintUnformatted(root) : NULL;
+        if (text) printf("@stream_status %s\n", text);
+        else console_answer_fallback("stream_status");
+        cJSON_free(text);
+        cJSON_Delete(root);
+        fflush(stdout);
+        return true;
+    }
+    if (!strncmp(line, "stream=", 7)) {
+        const char *arg = line + 7;
+        const char *url = arg;
+        const char *name = NULL;
+        int loops = 0;   /* forever, the serial default */
+        int fps = 0;
+        cJSON *root = NULL;
+        const char *error = NULL;
+        if (arg[0] == '{') {
+            root = cJSON_Parse(arg);
+            if (!cJSON_IsObject(root)) {
+                error = "invalid_json";
+                url = NULL;
+            } else {
+                cJSON *u = cJSON_GetObjectItemCaseSensitive(root, "url");
+                cJSON *nm =
+                    cJSON_GetObjectItemCaseSensitive(root, "name");
+                cJSON *l =
+                    cJSON_GetObjectItemCaseSensitive(root, "loops");
+                cJSON *f = cJSON_GetObjectItemCaseSensitive(root, "fps");
+                if (u && !cJSON_IsString(u)) error = "invalid_url";
+                if (nm && !cJSON_IsString(nm)) error = "invalid_name";
+                url = cJSON_IsString(u) ? u->valuestring : NULL;
+                name = cJSON_IsString(nm) ? nm->valuestring : NULL;
+                if (!url && !name && !error) error = "missing_field";
+                if (l && !cJSON_IsNumber(l)) error = "invalid_loops";
+                if (f && !cJSON_IsNumber(f)) error = "invalid_fps";
+                if (cJSON_IsNumber(l)) loops = l->valueint;
+                if (cJSON_IsNumber(f)) fps = f->valueint;
+            }
+        } else if (strncasecmp(arg, "http://", 7) != 0
+                   && strncasecmp(arg, "https://", 8) != 0) {
+            /* Not a URL: a preset name (stream_save). */
+            name = arg;
+            url = NULL;
+        }
+        if (!url && name && stream_preset_name_ok(name)) {
+            /* Resolved on the console task (NVS); the @stream
+             * answer comes from there. */
+            wifi_console_job_t *job = calloc(1, sizeof(*job));
+            if (!job) {
+                console_answer_fallback("stream");
+                cJSON_Delete(root);
+                return true;
+            }
+            job->auth = -1;
+            job->stream_play = true;
+            job->loops = loops;
+            job->fps = fps;
+            snprintf(job->preset_name, sizeof(job->preset_name),
+                     "%s", name);
+            cJSON_Delete(root);
+            return wifi_console_submit(job, "stream");
+        }
+        if (!error && !url)
+            error = name ? "invalid_name" : "missing_field";
+        if (!error && gnpe_face_stream(url, loops, fps)) {
+            printf("@stream {\"ok\":true}\n");
+        } else {
+            printf("@stream {\"ok\":false,\"error\":\"%s\"}\n",
+                   error ? error : gnpe_face_stream_start_error());
+        }
+        fflush(stdout);
+        cJSON_Delete(root);
+        return true;
+    }
+    const char *cmd = NULL;
+    const char *json = NULL;
+    bool list = false, forget = false, connect = false;
+    bool preset = false;
+    if (!strcmp(line, "wifi_list")) {
+        cmd = "wifi_list";
+        list = true;
+    } else if (!strncmp(line, "wifi_add=", 9)) {
+        cmd = "wifi_add";
+        json = line + 9;
+    } else if (!strncmp(line, "wifi_forget=", 12)) {
+        cmd = "wifi_forget";
+        json = line + 12;
+        forget = true;
+    } else if (!strncmp(line, "wifi_connect=", 13)) {
+        cmd = "wifi_connect";
+        json = line + 13;
+        connect = true;
+    } else if (!strcmp(line, "stream_list")) {
+        cmd = "stream_list";
+        preset = true;
+    } else if (!strncmp(line, "stream_save=", 12)) {
+        cmd = "stream_save";
+        json = line + 12;
+        preset = true;
+    } else if (!strncmp(line, "stream_forget=", 14)) {
+        cmd = "stream_forget";
+        json = line + 14;
+        preset = true;
+    } else if (!strncmp(line, "wifi_", 5)
+               || !strncmp(line, "stream_", 7)
+               || !strcmp(line, "wifi") || !strcmp(line, "stream")) {
+        /* Ours, but not a command: a typo'd or malformed form
+         * (wifi_add without '=', stream_foo, ...). Answer with
+         * the word typed, letters and '_' only, never the rest
+         * of the line (it may carry a password or a signed URL). */
+        char word[24];
+        size_t i = 0;
+        while (line[i] && i < sizeof(word) - 1
+               && ((line[i] >= 'a' && line[i] <= 'z') || line[i] == '_'))
+            word[i] = line[i], i++;
+        word[i] = '\0';
+        printf("@%s {\"ok\":false,\"error\":\"unknown_command\"}\n",
+               word[0] ? word : "unknown");
+        fflush(stdout);
+        return true;
+    } else {
+        return false;
+    }
+    wifi_console_job_t *job = calloc(1, sizeof(*job));
+    if (!job) {
+        console_answer_fallback(cmd);
+        fflush(stdout);
+        return true;
+    }
+    job->auth = -1;
+    job->list = list;
+    job->forget = forget;
+    job->connect = connect;
+    job->stream_list = preset && !json;
+    job->stream_save = preset && json && cmd[7] == 's';
+    job->stream_forget = preset && json && cmd[7] == 'f';
+    bool valid = list || job->stream_list;
+    const char *error = "invalid_json";
+    cJSON *root = json ? cJSON_Parse(json) : NULL;
+    if (json && !cJSON_IsObject(root)) {
+        valid = false;
+    } else if (json && preset) {
+        cJSON *name = cJSON_GetObjectItemCaseSensitive(root, "name");
+        cJSON *url = cJSON_GetObjectItemCaseSensitive(root, "url");
+        error = !name ? "missing_field" : "invalid_name";
+        valid = cJSON_IsString(name)
+            && stream_preset_name_ok(name->valuestring);
+        if (valid) snprintf(job->preset_name,
+                            sizeof(job->preset_name), "%s",
+                            name->valuestring);
+        if (valid && job->stream_save) {
+            bool is_https = false;
+            error = !url ? "missing_field" : "invalid_url";
+            valid = cJSON_IsString(url)
+                && fetch_url_valid(url->valuestring, &is_https);
+            if (valid) snprintf(job->preset_url,
+                                sizeof(job->preset_url), "%s",
+                                url->valuestring);
+        }
+        /* The URL copy cJSON made is wiped before it is freed. */
+        if (cJSON_IsString(url) && url->valuestring)
+            wifi_console_zero(url->valuestring,
+                              strlen(url->valuestring));
+    } else if (json) {
+        cJSON *ssid = cJSON_GetObjectItemCaseSensitive(root, "ssid");
+        cJSON *pass = cJSON_GetObjectItemCaseSensitive(root, "password");
+        cJSON *auth = cJSON_GetObjectItemCaseSensitive(root, "auth");
+        cJSON *hidden = cJSON_GetObjectItemCaseSensitive(root, "hidden");
+        error = !ssid ? "missing_field" : "invalid_ssid";
+        valid = cJSON_IsString(ssid) && ssid->valuestring
+            && wifi_console_text_ok(ssid->valuestring, 1,
+                                    WIFI_KNOWN_SSID_MAX);
+        if (valid) snprintf(job->ssid, sizeof(job->ssid), "%s",
+                            ssid->valuestring);
+        if (valid && !forget && !connect) {
+            /* No password field at all means "" (open, or keep the
+             * saved one); a passphrase is 8..63 chars, a raw PSK 64
+             * hex -- both fit WIFI_KNOWN_PASS_MAX. */
+            const char *p = cJSON_IsString(pass) && pass->valuestring
+                                ? pass->valuestring : "";
+            error = "invalid_password";
+            valid = (!pass || cJSON_IsString(pass))
+                && (p[0] == '\0'
+                    || wifi_console_text_ok(p, 8, WIFI_KNOWN_PASS_MAX));
+            if (valid) snprintf(job->password, sizeof(job->password),
+                                "%s", p);
+        }
+        if (valid && auth) {
+            error = "invalid_auth";
+            wifi_known_auth_t a = cJSON_IsString(auth)
+                ? wifi_known_auth_from_name(auth->valuestring)
+                : WIFI_KNOWN_AUTH_UNSUPPORTED;
+            valid = a != WIFI_KNOWN_AUTH_UNKNOWN
+                && a != WIFI_KNOWN_AUTH_UNSUPPORTED
+                && wifi_known_auth_fits(a, job->password);
+            if (valid) job->auth = (int)a;
+        }
+        if (valid && hidden) {
+            error = "invalid_hidden";
+            valid = cJSON_IsBool(hidden);
+            job->hidden = cJSON_IsTrue(hidden);
+        }
+    }
+    cJSON_Delete(root);
+    if (!valid) {
+        printf("@%s {\"ok\":false,\"error\":\"%s\"}\n", cmd, error);
+        fflush(stdout);
+        wifi_console_zero(job, sizeof(*job));
+        free(job);
+        return true;
+    }
+    return wifi_console_submit(job, cmd);
 }

@@ -2,6 +2,123 @@
 
 ## Unreleased
 
+- fast_gcm enabled, GHASH tables in PSRAM (2027-01-01): the GNPE
+  overlay now sets `CONFIG_HOMEHUB_FAST_GCM=y` and init calls
+  `fast_gcm_set_table_psram(true)`, so the SDK's faster AES-GCM
+  GHASH runs on this S3 board with its 8-bit tables in PSRAM
+  instead of internal RAM. Upstream defaults `fast_gcm` on only
+  for ESP32-C5 + PSRAM -- a conservative default from measuring
+  on the C5 alone; the S3 meets the same conditions (hardware
+  AES, no GCM engine). It wraps ESP-IDF's one-shot GCM entry
+  points, which the PSA driver calls for TLS records, Noise
+  transport and QUIC packet protection; CTR stays on the AES
+  DMA engine. (The SDK's S3 full-UI board turns hardware AES off
+  over DMA bounce-buffer contention; `fast_gcm`'s 2 KB staging
+  may avoid bouncing a whole TLS record, untested on a full-UI
+  board.) The tables are generated per key and reused for the
+  key's lifetime. Measured on real hardware (Doom clip over
+  QUIC; QUIC packet protection dominates, Noise/TLS within
+  noise): mode 2 (8-bit tables) 0.55 us/B with tables in
+  internal RAM, 0.581 us/B in PSRAM (about 5% slower), mode 1
+  (4-bit) 0.66 us/B, stock ESP-IDF path 0.80 us/B. A same-content
+  16 KB table set referenced from internal RAM vs PSRAM took
+  68 ns per reference either way (the working set fits in
+  cache). Internal-RAM residency (about 19 KB, on top of the
+  51.2 KB of double-buffered display buffers) surfaced ENOMEM
+  (Socket send failed 12) / PSA -132 during QUIC streaming;
+  PSRAM placement resolved both and raised `heap_free` from
+  61 KB to 77 KB. Verified on real hardware 2027-01-01: Doom
+  QUIC streaming with the PSRAM-table build, no error 12.
+  `gnpe.status` keeps the internal-RAM/DMA/lwIP diagnostics
+  (`int_largest_kb`, `int_min_kb`, `dma_free_kb`,
+  `dma_largest_kb`, `lwip_ip_memerr`, `lwip_ip_drop`,
+  `lwip_link_memerr`, `lwip_link_drop`, `lwip_udp_memerr`,
+  `lwip_udp_drop`, `lwip_udp_err`; `CONFIG_LWIP_STATS=y` in the
+  overlay). The measurement code (profile counters in
+  `gnpe.status`, serial `>gcm_mode=0|1|2` A/B switching,
+  `>gcm_prof_reset`, `>gcm_bench`) is not in `main`; it is kept
+  on the `fastgcm-measurement` branch, and the README (EN/JA)
+  documents how the numbers were measured. Binary hash changes;
+  no format or protocol change.
+
+- Wi-Fi join priority (2026-12-31): at boot and on reconnect the
+  first saved network (the one `>wifi_connect` named, kept first
+  in NVS) now joins whenever a scan hears it, even when another
+  saved network is stronger. Previously a weak first network
+  (below the quick-join RSSI floor) fell through to a full scan
+  and the strongest saved network won -- measured 2026-12-31:
+  `wifi_connect` back to the home AP, reboot, and a nearby phone
+  tethering AP took over on RSSI. Only when the priority network
+  is out of range or its join fails does the strongest saved
+  network in range take over, and that fallback join no longer
+  moves itself first in the saved list, so the priority survives
+  a trip away from it. Bounded by the existing join tries and
+  timeout; no new retry loop.
+
+- Tunnel diagnostics (2026-12-31): new read-only `gnpe.status`
+  command, and `gnpe.stream` `action: "status"` now returns the
+  same diagnostics payload (stream status, connected SSID,
+  channel, RSSI, recent rx KB/s, ring fill/minimum, underruns,
+  prefetch slots, heap/PSRAM, uptime). Previously the status
+  string was put in a bare result field, which the result
+  envelope (`wrap_result_json`) silently drops -- it forwards
+  only `ok`/`payload`/`error` -- so callers saw just
+  `{"ok":true}`. `gnpe.fetch` status/start answers moved into
+  `payload` for the same reason.
+
+- Serial-console Wi-Fi provisioning and stream control
+  (2026-12-28): the wired console (the same physical-access trust
+  as `>sdk_token=`) now takes `>wifi_add={"ssid":"...","password":
+  "..."}` (optional `"hidden":true`, optional `"auth":"psk"|"sae"|
+  "open"|"owe"` to pin the kind; without it the kind follows the
+  saved record or a scan that heard the AP, else PSK), `>wifi_list`
+  (SSIDs and kinds only, never passwords) and
+  `>wifi_forget={"ssid":"..."}`. Saving has the Settings entry's
+  semantics (`app_wifi_set_credentials()`, not compiled in this
+  board's build, so the GNPE backend reproduces them over
+  `wifi_known_remember()`): a secured network re-entered without
+  a password keeps its saved password and never silently becomes
+  open, and the change ends any Wi-Fi trial. The saved list holds at most 8 networks, most
+  recently saved first; a ninth drops the oldest, re-adding an
+  SSID updates it. Saving only: the current connection is not
+  dropped, the new network is joined from the next join on -- a
+  phone-tethering SSID can be remembered ahead of time.
+  `>wifi_connect={"ssid":"..."}` names a saved network to be on
+  now: it moves first in the saved list (the join priority, kept
+  in NVS across reboots) and is joined at once with
+  `wifi_mgr_connect()`, dropping another AP's connection; an
+  unsaved SSID is refused. A priority, not a pin: if that AP is
+  off, the join fails and the dongle rejoins the AP it was on,
+  the named network staying first for the next boot. Also
+  `>stream=<playlist URL>` (loops forever;
+  `>stream={"url":"...","loops":0,"fps":0}` to specify),
+  `>stream_stop` and `>stream_status`, reusing the `gnpe.stream`
+  implementation and its URL validation without the tunnel.
+  Stream presets for the long URLs: `>stream_save={"name":"doom",
+  "url":"https://..."}` remembers a playlist URL under a short
+  name (at most 8, names 1-16 of `[A-Za-z0-9_-]`, re-saving
+  replaces, a ninth distinct name is refused), `>stream=doom`
+  plays it, `>stream_list` lists names only and
+  `>stream_forget={"name":"doom"}` deletes one. Kept in NVS
+  (`gnpe_streams`) with each URL obfuscated like a Wi-Fi password
+  and erased with the pairing on an owner change; the URL is
+  validated on save as on play. The
+  firmware never echoes or logs the password or the stream URL.
+  Every console command answers its failures too, in one shape:
+  `@<cmd> {"ok":false,"error":"<reason>",...}` (`invalid_json`,
+  `missing_field`, `invalid_ssid`/`invalid_password`/
+  `invalid_auth`/`invalid_hidden`/`invalid_name`/`invalid_url`/
+  `invalid_loops`/`invalid_fps`, `not_saved`, `full`, `busy`,
+  `not_playing`, `join_failed`, `unsupported`, `storage`,
+  `memory`); a mistyped command answers `unknown_command` and an
+  over-long line `line_too_long`, neither echoing the line.
+  `wifi_forget` of an unsaved SSID is `not_saved` (it used to
+  report success), and `wifi_list`/`stream_list`/`stream_status`
+  gained the same `"ok"` field. Host checks:
+  `tools/test_serial_console_errors.py`.
+  Hash changes. `>wifi_list` real-device verified 2026-12-28;
+  the rest not yet.
+
 - Docs only (2026-12-28): README (EN/JA) now warns that the
   dongle's PCB antenna is very weak (measured RSSI about -75 to
   -85 dBm under 2 m from a low-power AP) and that streaming wants

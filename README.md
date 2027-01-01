@@ -55,7 +55,11 @@ care.
 - **`gnpe.notify`**: Muse pushes a short ASCII line (info / activity /
   approval) to the display over the existing Noise session. Display
   only; it never approves anything.
-- **Stored-secret obfuscation** (not encryption): the SDK token and
+- **`fast_gcm` AES-GCM acceleration with GHASH tables in PSRAM**:
+  the SDK's faster GHASH is enabled on this S3 board, but its
+  8-bit tables live in PSRAM, not internal RAM. Measured below
+  under "AES-GCM acceleration (fast_gcm)".
+\1 (not encryption): the SDK token and
   Wi-Fi passwords are XORed with a device-derived keystream before
   they are stored in NVS, so a raw dump does not show them in
   plaintext. The source is open, so treat this as a speed bump only.
@@ -86,6 +90,16 @@ below, and the dongle plays raw/RLE RGB565 frames.
   playlist is reloaded and new segments (by
   `#EXT-X-MEDIA-SEQUENCE`) keep playing, like live HLS. BOOT short
   press stops playback.
+- **`gnpe.status`**: read-only diagnostics over the tunnel (the
+  same payload as `gnpe.stream` with `action: "status"`): stream
+  status, connected SSID, channel, RSSI, recent rx KB/s, ring
+  buffer fill/minimum, underruns, prefetch slots, heap/PSRAM,
+  uptime, and internal-RAM/DMA/lwIP diagnostics
+  (`int_largest_kb`, `int_min_kb`, `dma_free_kb`,
+  `dma_largest_kb`, `lwip_ip_memerr`, `lwip_ip_drop`,
+  `lwip_link_memerr`, `lwip_link_drop`, `lwip_udp_memerr`,
+  `lwip_udp_drop`, `lwip_udp_err`). Changes nothing; no
+  password, token or URL is included.
 
 ### GNPC clip format (v1)
 
@@ -149,6 +163,162 @@ firmware update -- this is more fragile than the HTTP/1.1 CA
 bundle, and esp-http3 itself is a young library (started
 2025-11-29), so the version is pinned and updates get a diff
 audit first.
+
+### AES-GCM acceleration (fast_gcm): tables in PSRAM, internal RAM kept free
+
+The GNPE overlay sets `CONFIG_HOMEHUB_FAST_GCM=y`. Upstream
+defaults the SDK's faster AES-GCM GHASH (`fast_gcm`) on only for
+ESP32-C5 + PSRAM. That C5-only default is a conservative default
+based on measurement on the C5 alone, not an S3 limitation: the
+ESP32-S3 also has hardware AES and no dedicated GCM engine, so it
+meets the same conditions. `fast_gcm` wraps ESP-IDF's one-shot
+GCM entry points, which the PSA driver calls for TLS records,
+Noise transport and QUIC packet protection; CTR stays on the AES
+DMA engine. (For contrast, the SDK's S3 full-UI board turns
+hardware AES off entirely because of DMA bounce-buffer
+contention. `fast_gcm` stages data through a 2 KB buffer, which
+may avoid bouncing a whole TLS record; that possibility is
+untested on a full-UI board.)
+
+The decision that matters on this board is where the GHASH
+tables live. The 8-bit tables are generated per key and reused
+for the key's lifetime, so they are resident for as long as a
+session lasts. Kept in internal RAM they occupy about 19 KB --
+and internal RAM is exactly what everything else here fights
+over:
+
+```
+internal RAM (scarce, DMA-capable)
+[ display buffers 2 x 25.6 KB = 51.2 KB ][ Wi-Fi / lwIP / DMA / sockets ... ][ free ]
+                                          ^ about 19 KB of GHASH tables here
+                                            surfaced ENOMEM (Socket send failed 12)
+                                            and PSA -132 during QUIC streaming
+PSRAM (8 MB)
+[ stream ring / clip buffers ... ][ 8-bit GHASH tables, per key ][ ... ]
+```
+
+So this build calls `fast_gcm_set_table_psram(true)` at init and
+the tables live in PSRAM. That resolved the ENOMEM / PSA -132
+failures during QUIC streaming and raised `heap_free` from
+61 KB to 77 KB, at a speed cost of only about 5% (below). The
+PSRAM-table build was verified on real hardware on 2027-01-01:
+Doom QUIC streaming ran with no Socket-send error 12.
+
+Measured on real hardware (2027-01-01, Doom clip over QUIC;
+method below). QUIC packet protection dominates the AES-GCM
+workload; Noise and TLS are within measurement noise by
+comparison:
+
+| GHASH route | QUIC packet protection |
+| --- | --- |
+| mode 2, 8-bit tables in internal RAM | 0.55 us/B |
+| mode 2, 8-bit tables in PSRAM (this build) | 0.581 us/B |
+| mode 1, 4-bit tables | 0.66 us/B |
+| mode 0, stock ESP-IDF path | 0.80 us/B |
+
+PSRAM tables cost about 5% against internal-RAM tables
+(0.55 -> 0.581 us/B) and are still well ahead of the stock IDF
+path (0.80 us/B). A same-content 16 KB table set (four 8-bit
+GHASH tables' worth) referenced from internal RAM vs PSRAM took
+68 ns per reference either way -- the working set fits in cache,
+so placement is a memory decision, not a speed decision.
+
+How this was measured: the measurement code is not in `main`;
+it is kept on the **`fastgcm-measurement`** branch. That branch
+adds profile counters (AES-GCM calls/bytes/microseconds per
+route, `fast` vs `idf`, and per inferred caller class: 256-bit
+key = Noise, 128-bit key + 13-byte AAD = TLS 1.2 record,
+128-bit key + other AAD = QUIC), readable as a `gcm` object in
+`gnpe.status`; serial `>gcm_mode=0|1|2` switches the GHASH
+implementation for A/B runs (switch while no stream is running)
+and `>gcm_prof_reset` zeroes the counters; serial `>gcm_bench`
+times 1M random and 1M sequential lookups over the same 16 KB
+table set in internal RAM vs PSRAM, with matching checksums.
+The workload numbers above come from playing the Doom clip via
+`gnpe.stream` over QUIC/HTTP/3, then reading the counters back
+through `gnpe.status` and dividing microseconds by bytes per
+caller class, while watching `heap_free` and the internal-RAM /
+DMA / lwIP diagnostics in the same payload. Note the A/B caveat
+found while measuring: switching modes does not free already
+resident tables, so a mode comparison run after internal-RAM
+tables exist is contaminated by their residency -- compare
+across fresh boots.
+
+## Serial-console commands
+
+The wired console (USB Serial/JTAG, 115200) takes one command per
+line after a leading `>`, ended with LF (Ctrl+J in Tera Term; there
+is no echo). This is physical access, the same trust as the stock
+`>sdk_token=` command. Besides that stock command, this build adds:
+
+- `>wifi_add={"ssid":"...","password":"..."}` -- remember a Wi-Fi
+  network. JSON, so SSIDs and passwords may contain spaces.
+  `"password":""` is an open network (or, for an SSID already saved
+  as secured, keeps the saved password -- it never silently becomes
+  open). Optional `"hidden":true` for a non-broadcast SSID, and
+  optional `"auth":"psk"|"sae"|"open"|"owe"` to pin the kind;
+  without it the kind follows the saved record or a scan that heard
+  the AP (WPA3-only is saved as SAE), else PSK (WPA2-or-better, so
+  a WPA2/WPA3 transition hotspot works). Pin `"auth":"sae"` for a
+  WPA3-only hotspot added while it is off. At most 8 networks are
+  kept, most recently saved first; a ninth drops the oldest, and
+  re-adding an SSID updates it. Saving only: the current connection
+  is not dropped, the new network is joined from the next join on
+  (a disconnect, a reboot, or a join scan that finds it), so a
+  phone-tethering SSID can be remembered ahead of time.
+- `>wifi_list` -- the saved SSIDs and kinds. Passwords are never
+  printed.
+- `>wifi_forget={"ssid":"..."}` -- forget one saved network.
+- `>wifi_connect={"ssid":"..."}` -- be on this saved network now:
+  it moves first in the saved list (the join priority, kept in NVS,
+  so it survives a reboot) and is joined at once, dropping the
+  connection to another AP. An SSID that is not saved is refused
+  (`"error":"not_saved"`; `wifi_add` it first). A priority, not a
+  pin: if that AP is off the join fails (`"error":"join_failed"`)
+  and the dongle rejoins the AP it was on; the named network stays
+  first, so at the next boot and on reconnect it joins whenever it
+  is heard, even if another saved network is stronger. Only when
+  it is out of range or its join fails does the strongest saved
+  network in range take over, and that fallback does not replace
+  the priority. Switching APs interrupts a
+  running
+  stream; its stall retry reconnects on the new network.
+- `>stream=<playlist URL>` -- start `gnpe.stream` playback directly,
+  no tunnel needed; loops forever. `>stream={"url":"...","loops":0,
+  "fps":0}` specifies loops/fps. Same URL validation as the tunnel
+  command. The firmware never echoes or logs the URL.
+- `>stream_save={"name":"doom","url":"https://..."}` -- remember a
+  playlist URL under a short name, so it can be played with
+  `>stream=doom` (or `>stream={"name":"doom","loops":0,"fps":0}`)
+  instead of typing the whole URL. At most 8 presets, names 1-16
+  characters of `[A-Za-z0-9_-]`; re-saving a name replaces its URL,
+  a ninth distinct name is refused (`"error":"full"`). Kept in NVS
+  with the URL obfuscated like a Wi-Fi password (a raw flash dump
+  does not show it; it is obfuscation, not encryption), and erased
+  with the pairing on an owner change. The URL is validated on
+  save with the same checks as playback.
+- `>stream_list` -- the saved preset names. URLs are never printed.
+- `>stream_forget={"name":"doom"}` -- forget one preset.
+- `>stream_stop`, `>stream_status` -- stop / report playback.
+
+Answers come back as `@wifi_add {"ok":true,...}` and the like.
+Passwords are never printed or logged by the firmware (what you
+type is, of course, in your own terminal scrollback).
+
+Every command answers, including the failures -- nothing fails
+silently. A failure is `@<cmd> {"ok":false,"error":"<reason>",...}`
+with a reason such as `invalid_json`, `missing_field`,
+`invalid_ssid`, `invalid_password`, `invalid_auth`,
+`invalid_hidden`, `invalid_name`, `invalid_url`, `invalid_loops`,
+`invalid_fps`, `not_saved` (forget/connect/play of something that
+isn't saved), `full` (a ninth preset), `busy` (another console
+command or stream is running), `not_playing` (`stream_stop` with
+nothing playing), `join_failed`, `unsupported`, `storage` or
+`memory`. A mistyped command answers `unknown_command` (the line
+itself is never echoed back), and a line over the console's
+1023-byte limit answers `@unknown {"ok":false,
+"error":"line_too_long"}`. `tools/test_serial_console_errors.py`
+checks the validators and answer shapes on the host.
 
 ## Build
 
