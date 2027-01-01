@@ -36,6 +36,7 @@
 #include "esp_attr.h"
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
+#include "esp_memory_utils.h"  /* TEMP gcm_bench placement check */
 #include "esp_http_client.h"
 #include "gnpe_h3.h"  /* 78/esp-http3 (Apache-2.0) QUIC/HTTP/3 wrapper */
 #include <time.h>
@@ -51,15 +52,24 @@
 
 static const char *TAG = "gnpe.face";
 
-/* fast_gcm table placement is set in gnpe_face_init (PSRAM tables,
- * internal RAM kept for QUIC/tunnel); lwIP error counters feed the
- * gnpe.status diagnostics when CONFIG_LWIP_STATS is on. */
+/* TEMP fast_gcm profile (2027-01-01 measurement; remove with
+ * apply_gnpe_entry.py section 7g): counters live in the SDK's
+ * main/fast_gcm.c wrap points. [route][class][calls, bytes, us],
+ * route 0 = fast path, 1 = IDF fallback (everything while the
+ * mode is OFF, for the A/B); class inferred from key size / AAD
+ * length: 0 = 256-bit key (Noise), 1 = 128-bit + AAD 13 (TLS 1.2
+ * record), 2 = 128-bit + other AAD (QUIC header), 3 = other. */
 #include "sdkconfig.h"
 #if CONFIG_HOMEHUB_FAST_GCM
 #include "fast_gcm.h"
+extern void gnpe_fastgcm_profile(unsigned out[2][4][3]);
+extern void gnpe_fastgcm_profile_reset(void);
+/* TEMP diag (2027-01-01): allocated 8-bit GHASH tables and
+ * whether they live in PSRAM (apply section 7g). */
+extern void gnpe_fastgcm_table_info(int *count, int *psram);
 #endif
 #if CONFIG_LWIP_STATS
-#include "lwip/stats.h"
+#include "lwip/stats.h"  /* TEMP diag: mem/udp error counters */
 #endif
 
 #if GNPE_H3_DIAG
@@ -1349,11 +1359,11 @@ void gnpe_face_diag_json(char *out, size_t cap)
     cJSON_AddNumberToObject(root, "psram_largest_kb",
         (double)(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) /
                  1024));
-    /* Internal-RAM/DMA diagnostics: heap_free_kb alone hides
-     * whether the largest contiguous / DMA-capable block or the
-     * lwIP pools run out first during QUIC streaming (Socket
-     * send failed 12 / PSA -132 were the symptoms that added
-     * these). All sizes in KB. */
+    /* TEMP internal-RAM diagnostics (2027-01-01 fast_gcm PSRAM
+     * table measurement): heap_free_kb alone hid whether the
+     * largest contiguous / DMA-capable block or the lwIP pools
+     * ran out first during QUIC streaming (Socket send failed
+     * 12 / PSA -132). All sizes in KB. */
     cJSON_AddNumberToObject(root, "int_largest_kb",
         (double)(heap_caps_get_largest_free_block(
                      MALLOC_CAP_INTERNAL) / 1024));
@@ -1384,8 +1394,44 @@ void gnpe_face_diag_json(char *out, size_t cap)
     cJSON_AddNumberToObject(root, "lwip_udp_err",
                             lwip_stats.udp.err);
 #endif
+#if CONFIG_HOMEHUB_FAST_GCM
+    {
+        int g8_count = 0, g8_psram = 0;
+        gnpe_fastgcm_table_info(&g8_count, &g8_psram);
+        cJSON_AddNumberToObject(root, "g8_tables", g8_count);
+        cJSON_AddBoolToObject(root, "g8_psram", g8_psram != 0);
+    }
+#endif
     cJSON_AddNumberToObject(root, "uptime_s",
                             (double)(now / 1000000));
+#if CONFIG_HOMEHUB_FAST_GCM
+    /* TEMP profile (see top of file): "gcm":{"mode":2,
+     * "fast":[[calls,bytes,us] x4 classes], "idf":[[...] x4]}.
+     * 32-bit counters; reset with serial >gcm_prof_reset. */
+    {
+        unsigned prof[2][4][3];
+        gnpe_fastgcm_profile(prof);
+        cJSON *gcm = cJSON_AddObjectToObject(root, "gcm");
+        if (gcm) {
+            cJSON_AddNumberToObject(gcm, "mode",
+                                    (int)fast_gcm_get_mode());
+            static const char *const route_name[2] = {"fast", "idf"};
+            for (int r = 0; r < 2; r++) {
+                cJSON *route = cJSON_AddArrayToObject(gcm,
+                                                      route_name[r]);
+                if (!route) continue;
+                for (int c = 0; c < 4; c++) {
+                    cJSON *cls = cJSON_CreateArray();
+                    if (!cls) continue;
+                    for (int k = 0; k < 3; k++)
+                        cJSON_AddItemToArray(cls,
+                            cJSON_CreateNumber((double)prof[r][c][k]));
+                    cJSON_AddItemToArray(route, cls);
+                }
+            }
+        }
+    }
+#endif
     char *json = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     if (json) {
@@ -2704,20 +2750,19 @@ static void face_task(void *arg)
 void gnpe_face_init(void)
 {
 #if CONFIG_HOMEHUB_FAST_GCM
-    /* Keep the 8-bit GHASH tables (up to four 4 KB tables,
-     * 16 KB) in PSRAM instead of internal RAM. Measured on
-     * device 2027-01-01: fast_gcm beats the IDF path (QUIC
-     * packet protection 0.55 vs 0.80 us/B with internal tables,
-     * 0.581 us/B with PSRAM tables) but its ~19 KB internal-RAM
+    /* TEMP measurement variant (2027-01-01): keep the 8-bit GHASH
+     * tables (up to four 4 KB tables, 16 KB) in PSRAM instead of
+     * internal RAM. On-device A/B showed fast_gcm is faster
+     * (QUIC 0.55 vs 0.80 us/B) but its ~19 KB internal-RAM
      * residency surfaced ENOMEM (Socket send failed 12) /
-     * PSA -132 during QUIC streaming, so internal RAM is kept
-     * for QUIC/tunnel and the tables live in PSRAM (~3.3 KB
-     * internal left: the 2 KB staging bounce and per-key
-     * state). Mode switches do not free the tables, so this
-     * must be set before the first GCM operation allocates
-     * them; gnpe_face_init runs from led_status init, before
-     * Wi-Fi/TLS/Noise traffic, and the call also drops any
-     * cached tables, so it is safe here. */
+     * PSA -132 during Doom QUIC streaming; mode switches do not
+     * free the tables, so this must be set before the first GCM
+     * operation allocates them. gnpe_face_init runs from
+     * led_status init, before Wi-Fi/TLS/Noise traffic; the call
+     * also drops any cached tables, so it is safe here. The
+     * 2 KB staging bounce and per-key state stay internal.
+     * Remove with the TEMP profile hooks if the fast path (or
+     * PSRAM tables) does not pay. */
     fast_gcm_set_table_psram(true);
 #endif
     gnpe_h3ck_boot_report();          /* diag: prev boot's last CK */
@@ -3326,12 +3371,140 @@ static bool wifi_console_submit(wifi_console_job_t *job, const char *cmd)
     return true;
 }
 
+#if CONFIG_HOMEHUB_FAST_GCM
+/* TEMP table-placement bench (2027-01-01; remove with apply
+ * section 7g): >gcm_bench builds the same 16 KB table set as
+ * the four 8-bit GHASH tables (4 x 256 entries x 4 words) in
+ * internal RAM and in PSRAM, then times random and sequential
+ * entry lookups (each reads the entry's 4 words, like a GHASH
+ * step) over both. Same content and same index sequence, so
+ * the checksums must match across placements; the checksum
+ * also keeps the loads from being optimized away. Run while
+ * no stream runs: it blocks the console for the bench and the
+ * internal allocation itself is part of the measurement. */
+#define GCM_BENCH_ENTRIES 1024          /* 4 tables x 256 */
+#define GCM_BENCH_REFS 1000000
+static uint32_t gcm_bench_run(const uint32_t *tab, bool random_idx,
+                              int64_t *us_out)
+{
+    uint32_t acc = 0x9e3779b9u, state = 0x12345678u;
+    /* Warmup (cache / PSRAM page-in), not timed. */
+    for (int i = 0; i < 100000; i++) {
+        state = state * 1664525u + 1013904223u;
+        const uint32_t *e = tab + ((state >> 16) & (GCM_BENCH_ENTRIES - 1)) * 4;
+        acc ^= e[0] + e[1] + e[2] + e[3];
+    }
+    state = 0x12345678u;
+    int64_t t0 = esp_timer_get_time();
+    if (random_idx) {
+        for (int i = 0; i < GCM_BENCH_REFS; i++) {
+            state = state * 1664525u + 1013904223u;
+            const uint32_t *e =
+                tab + ((state >> 16) & (GCM_BENCH_ENTRIES - 1)) * 4;
+            acc ^= e[0] + ((acc << 1) | (acc >> 31));
+            acc ^= e[1] + e[2] + e[3];
+        }
+    } else {
+        for (int i = 0; i < GCM_BENCH_REFS; i++) {
+            const uint32_t *e = tab + (i & (GCM_BENCH_ENTRIES - 1)) * 4;
+            acc ^= e[0] + ((acc << 1) | (acc >> 31));
+            acc ^= e[1] + e[2] + e[3];
+        }
+    }
+    *us_out = esp_timer_get_time() - t0;
+    return acc;
+}
+static void gcm_bench(void)
+{
+    const size_t bytes = GCM_BENCH_ENTRIES * 4 * sizeof(uint32_t);
+    uint32_t *iram = heap_caps_malloc(bytes,
+                                      MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    uint32_t *psram = heap_caps_malloc(bytes,
+                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!iram || !psram) {
+        printf("@gcm_bench {\"ok\":false,\"error\":\"alloc\","
+               "\"iram\":%s,\"psram\":%s}\n",
+               iram ? "true" : "false", psram ? "true" : "false");
+        fflush(stdout);
+        heap_caps_free(iram);
+        heap_caps_free(psram);
+        return;
+    }
+    uint32_t state = 0xdeadbeefu;
+    for (size_t i = 0; i < bytes / sizeof(uint32_t); i++) {
+        state ^= state << 13; state ^= state >> 17; state ^= state << 5;
+        iram[i] = state;
+    }
+    memcpy(psram, iram, bytes);
+    int64_t us[2][2];   /* [placement][random=0, seq=1] */
+    uint32_t sum[2][2];
+    const uint32_t *tab[2] = {iram, psram};
+    for (int p = 0; p < 2; p++)
+        for (int r = 0; r < 2; r++)
+            sum[p][r] = gcm_bench_run(tab[p], r == 0, &us[p][r]);
+    printf("@gcm_bench {\"ok\":true,\"refs\":%d,\"bytes\":%u,"
+           "\"iram_ptr_internal\":%s,\"psram_ptr_external\":%s,"
+           "\"iram_random_us\":%lld,\"iram_random_ns\":%lld,"
+           "\"psram_random_us\":%lld,\"psram_random_ns\":%lld,"
+           "\"iram_seq_us\":%lld,\"iram_seq_ns\":%lld,"
+           "\"psram_seq_us\":%lld,\"psram_seq_ns\":%lld,"
+           "\"sum_random\":\"%08lx\",\"sum_seq\":\"%08lx\","
+           "\"sums_match\":%s}\n",
+           GCM_BENCH_REFS, (unsigned)bytes,
+           esp_ptr_internal(iram) ? "true" : "false",
+           esp_ptr_external_ram(psram) ? "true" : "false",
+           (long long)us[0][0],
+           (long long)(us[0][0] * 1000 / GCM_BENCH_REFS),
+           (long long)us[1][0],
+           (long long)(us[1][0] * 1000 / GCM_BENCH_REFS),
+           (long long)us[0][1],
+           (long long)(us[0][1] * 1000 / GCM_BENCH_REFS),
+           (long long)us[1][1],
+           (long long)(us[1][1] * 1000 / GCM_BENCH_REFS),
+           (unsigned long)sum[0][0], (unsigned long)sum[0][1],
+           (sum[0][0] == sum[1][0] && sum[0][1] == sum[1][1])
+               ? "true" : "false");
+    fflush(stdout);
+    heap_caps_free(iram);
+    heap_caps_free(psram);
+}
+#endif
+
 bool gnpe_serial_console_command(const char *line)
 {
     /* Stream control without the tunnel: the same gnpe_face_stream()
      * the gnpe.stream command uses, URL validation included. The
      * URL is never echoed or logged (it may be signed); the console
      * line buffer is wiped by the stock reader after dispatch. */
+#if CONFIG_HOMEHUB_FAST_GCM
+    /* TEMP fast_gcm A/B (2027-01-01; remove with apply section 7g):
+     * >gcm_mode=0|1|2 switches IDF / 4-bit / 8-bit GHASH tables at
+     * run time (fast_gcm_set_mode; switch while no stream runs --
+     * the SDK documents it as not thread-safe against operations
+     * in flight), >gcm_prof_reset zeroes the profile counters
+     * read back through gnpe.status. */
+    if (!strncmp(line, "gcm_mode=", 9)) {
+        int mode = line[9] - '0';
+        if (mode < 0 || mode > 2 || line[10] != '\0') {
+            printf("@gcm_mode {\"ok\":false,\"error\":\"bad_mode\"}\n");
+        } else {
+            fast_gcm_set_mode((fast_gcm_mode_t)mode);
+            printf("@gcm_mode {\"ok\":true,\"mode\":%d}\n", mode);
+        }
+        fflush(stdout);
+        return true;
+    }
+    if (!strcmp(line, "gcm_prof_reset")) {
+        gnpe_fastgcm_profile_reset();
+        printf("@gcm_prof_reset {\"ok\":true}\n");
+        fflush(stdout);
+        return true;
+    }
+    if (!strcmp(line, "gcm_bench")) {
+        gcm_bench();
+        return true;
+    }
+#endif
     if (!strcmp(line, "stream_stop")) {
         bool was = gnpe_face_stream_playing();
         gnpe_face_stream_stop();

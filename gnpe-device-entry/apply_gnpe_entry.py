@@ -444,58 +444,6 @@ edit("esp32/main/noise_control.cpp",
 #if CONFIG_HOMEHUB_TUNNEL && !CONFIG_MUSE_GADGET_BLE_STANDALONE
     // Offered only where app.c handles it: a BLE-only gadget has no network to scan.""")
 
-# 7d. Serial-console Wi-Fi provisioning and stream control:
-# >wifi_add={...} / >wifi_list / >wifi_forget={...} and
-# >stream=<url> / >stream_stop / >stream_status on the wired
-# console, the same physical-access trust as >sdk_token=. The
-# parsing/saving lives in gnpe_face.c
-# (gnpe_serial_console_command); this only hooks the stock console
-# dispatch, guarded to this backend.
-edit("esp32/main/sdk_token_console.c",
-"""#include "sdk_token_console.h"
-""",
-"""#include "sdk_token_console.h"
-#if CONFIG_HOMEHUB_LED_BACKEND_GNPE_ST7735
-#include "gnpe_face.h"
-#endif
-""")
-edit("esp32/main/sdk_token_console.c",
-"""    if (proxy_command(line)) return true;
-""",
-"""    if (proxy_command(line)) return true;
-#if CONFIG_HOMEHUB_LED_BACKEND_GNPE_ST7735
-    if (gnpe_serial_console_command(line)) return true;
-#endif
-""")
-# No silent failures on this console: a '>' line nothing claimed
-# (a typo'd command) and a line too long for the reader both get
-# an answer in the same @<cmd> {"ok":false,"error":...} shape as
-# the GNPE commands. The line itself is never echoed back (it may
-# carry a token, a password or a signed URL).
-edit("esp32/main/sdk_token_console.c",
-"""    if (strncmp(line, COMMAND, strlen(COMMAND)) != 0) return false;
-""",
-"""    if (strncmp(line, COMMAND, strlen(COMMAND)) != 0) {
-#if CONFIG_HOMEHUB_LED_BACKEND_GNPE_ST7735 && !CONFIG_MUSE_WASM_APPS && !CONFIG_MUSE_AVATAR_SYNC
-        printf("@unknown {\\"ok\\":false,\\"error\\":\\"unknown_command\\"}\\n");
-        fflush(stdout);
-        return true;
-#else
-        return false;
-#endif
-    }
-""")
-edit("esp32/main/sdk_token_console.c",
-"""    if (!r->overflow && r->buf[0] == '>' && !muse_local_press_console(r->buf + 1)) sdk_token_console_command(r->buf + 1);
-""",
-"""    if (r->overflow && r->buf[0] == '>') {
-#if CONFIG_HOMEHUB_LED_BACKEND_GNPE_ST7735
-        printf("@unknown {\\"ok\\":false,\\"error\\":\\"line_too_long\\"}\\n");
-        fflush(stdout);
-#endif
-    } else if (!r->overflow && r->buf[0] == '>' && !muse_local_press_console(r->buf + 1)) sdk_token_console_command(r->buf + 1);
-""")
-
 # 7e. gnpe.status command: read-only stream/Wi-Fi diagnostics over
 # the tunnel (same payload as gnpe.stream action=status, usable
 # while idle too). The result envelope forwards only
@@ -523,8 +471,7 @@ edit("esp32/main/noise_control.cpp",
                 "Read-only GNPE diagnostics: stream status, connected "
                 "SSID, channel, RSSI dBm, recent rx KB/s, ring buffer "
                 "fill/minimum, underruns, prefetch slots, heap/PSRAM, "
-                "internal-RAM/DMA largest blocks, lwIP error "
-                "counters, uptime. Same payload as gnpe.stream action=status. "
+                "uptime. Same payload as gnpe.stream action=status. "
                 "Display only; changes nothing.",
                 nullptr, nullptr);
 #endif
@@ -600,6 +547,220 @@ edit("esp32/main/app.c",
                 else if ((k == 0) == (bk == 0)
                          && seen[i].rssi > seen[best].rssi) best = i;
             }""")
+
+# 7g. TEMPORARY fast_gcm profile counters (2027-01-01 measurement).
+# CONFIG_HOMEHUB_FAST_GCM is enabled in the GNPE overlay (upstream
+# defaults it on only for ESP32-C5 + PSRAM; the S3 has hardware AES
+# and no GCM engine, so it qualifies). This section only adds
+# counting to the SDK's main/fast_gcm.c wrap points: per route
+# (0 = fast path, 1 = IDF fallback, which is also everything while
+# the mode is OFF for the A/B) and per inferred caller class,
+# calls / payload bytes / microseconds. gnpe_face.c reads the
+# counters into the gnpe.status "gcm" object and takes the serial
+# >gcm_mode= / >gcm_prof_reset commands. Remove this whole section
+# plus those gnpe_face.c hooks after measuring; keep or drop the
+# overlay line based on the result. 32-bit counters wrap at about
+# 4 GB of payload / 71 minutes of accumulated GCM time; reset
+# before a measurement run.
+edit("esp32/main/fast_gcm.c",
+"""#include "esp_heap_caps.h"
+#include "esp_log.h\"""",
+"""#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_timer.h"  // GNPE TEMP profile (apply section 7g)""")
+edit("esp32/main/fast_gcm.c",
+"""static atomic_uint s_fast, s_fallback;
+""",
+"""static atomic_uint s_fast, s_fallback;
+
+/* GNPE TEMP profile (2027-01-01; remove with apply section 7g and
+ * the gnpe_face.c diag/serial hooks). Class is inferred at this
+ * layer, the only place both routes are visible:
+ *   0: 256-bit key            (Noise transport; a TLS AES-256
+ *                              suite would land here too)
+ *   1: 128-bit key, AAD 13    (TLS 1.2 record additional data)
+ *   2: 128-bit key, other AAD (QUIC packet header as AAD)
+ *   3: anything else
+ * Bytes are payload length (AAD not counted). Time wraps the route
+ * call only; the self-test's direct calls are not counted, and a
+ * fast-path NOT_STARTED attempt that falls back counts only as
+ * fallback. [route][class][calls, bytes, us]. */
+static atomic_uint s_gnpe_gcm[2][4][3];
+static int gnpe_gcm_class(const esp_gcm_context *ctx, size_t aad_len) {
+    if (!ctx) return 3;
+    if (ctx->aes_ctx.key_bytes == 32) return 0;
+    if (ctx->aes_ctx.key_bytes == 16) return aad_len == 13 ? 1 : 2;
+    return 3;
+}
+static void gnpe_gcm_record(int route, int cls, size_t length, int64_t t0) {
+    int64_t dt = esp_timer_get_time() - t0;
+    atomic_fetch_add(&s_gnpe_gcm[route][cls][0], 1);
+    atomic_fetch_add(&s_gnpe_gcm[route][cls][1], (unsigned)length);
+    if (dt > 0) atomic_fetch_add(&s_gnpe_gcm[route][cls][2], (unsigned)dt);
+}
+void gnpe_fastgcm_profile(unsigned out[2][4][3]) {
+    for (int r = 0; r < 2; r++)
+        for (int c = 0; c < 4; c++)
+            for (int k = 0; k < 3; k++)
+                out[r][c][k] = atomic_load(&s_gnpe_gcm[r][c][k]);
+}
+void gnpe_fastgcm_profile_reset(void) {
+    for (int r = 0; r < 2; r++)
+        for (int c = 0; c < 4; c++)
+            for (int k = 0; k < 3; k++)
+                atomic_store(&s_gnpe_gcm[r][c][k], 0);
+}
+""")
+edit("esp32/main/fast_gcm.c",
+"""    if (ctx && iv && tag && tag_len >= 4 && tag_len <= 16 && use_fast(iv_len)
+        && (aad_len == 0 || aad) && (length == 0 || (input && output))) {
+        uint8_t full[16];
+        int rc = fast_gcm(ctx, mode, length, iv, aad, aad_len, input, output, full);
+        if (rc == 0) {
+            memcpy(tag, full, tag_len);
+            atomic_fetch_add(&s_fast, 1);
+            return 0;
+        }
+        if (rc != FAST_GCM_NOT_STARTED) return rc;   // output written: see fast_gcm()
+    }
+    atomic_fetch_add(&s_fallback, 1);
+    return __real_esp_aes_gcm_crypt_and_tag(ctx, mode, length, iv, iv_len, aad, aad_len,
+                                            input, output, tag_len, tag);""",
+"""    int cls = gnpe_gcm_class(ctx, aad_len);   // GNPE TEMP profile (7g)
+    if (ctx && iv && tag && tag_len >= 4 && tag_len <= 16 && use_fast(iv_len)
+        && (aad_len == 0 || aad) && (length == 0 || (input && output))) {
+        uint8_t full[16];
+        int64_t t0 = esp_timer_get_time();
+        int rc = fast_gcm(ctx, mode, length, iv, aad, aad_len, input, output, full);
+        if (rc == 0) {
+            gnpe_gcm_record(0, cls, length, t0);
+            memcpy(tag, full, tag_len);
+            atomic_fetch_add(&s_fast, 1);
+            return 0;
+        }
+        if (rc != FAST_GCM_NOT_STARTED) {   // output written: see fast_gcm()
+            gnpe_gcm_record(0, cls, length, t0);
+            return rc;
+        }
+    }
+    atomic_fetch_add(&s_fallback, 1);
+    int64_t t0 = esp_timer_get_time();
+    int rc = __real_esp_aes_gcm_crypt_and_tag(ctx, mode, length, iv, iv_len, aad, aad_len,
+                                              input, output, tag_len, tag);
+    gnpe_gcm_record(1, cls, length, t0);
+    return rc;""")
+edit("esp32/main/fast_gcm.c",
+"""    if (ctx && iv && tag && tag_len >= 4 && tag_len <= 16 && use_fast(iv_len)
+        && (aad_len == 0 || aad) && (length == 0 || (input && output))) {
+        uint8_t check[16];
+        int rc = fast_gcm(ctx, ESP_AES_DECRYPT, length, iv, aad, aad_len, input, output, check);
+        if (rc == 0) {
+            atomic_fetch_add(&s_fast, 1);""",
+"""    int cls = gnpe_gcm_class(ctx, aad_len);   // GNPE TEMP profile (7g)
+    if (ctx && iv && tag && tag_len >= 4 && tag_len <= 16 && use_fast(iv_len)
+        && (aad_len == 0 || aad) && (length == 0 || (input && output))) {
+        uint8_t check[16];
+        int64_t t0 = esp_timer_get_time();
+        int rc = fast_gcm(ctx, ESP_AES_DECRYPT, length, iv, aad, aad_len, input, output, check);
+        if (rc == 0) {
+            gnpe_gcm_record(0, cls, length, t0);
+            atomic_fetch_add(&s_fast, 1);""")
+edit("esp32/main/fast_gcm.c",
+"""void fast_gcm_set_table_psram(bool psram) {
+    s_g8_caps = MALLOC_CAP_8BIT | (psram ? MALLOC_CAP_SPIRAM : MALLOC_CAP_INTERNAL);
+    for (int i = 0; i < CACHE_ENTRIES; i++) {
+        heap_caps_free(s_cache[i].g8);
+        s_cache[i].g8 = NULL;
+    }
+    s_g8_count = 0;
+}
+""",
+"""void fast_gcm_set_table_psram(bool psram) {
+    s_g8_caps = MALLOC_CAP_8BIT | (psram ? MALLOC_CAP_SPIRAM : MALLOC_CAP_INTERNAL);
+    for (int i = 0; i < CACHE_ENTRIES; i++) {
+        heap_caps_free(s_cache[i].g8);
+        s_cache[i].g8 = NULL;
+    }
+    s_g8_count = 0;
+}
+
+/* GNPE TEMP diag (2027-01-01; remove with apply section 7g):
+ * allocated 8-bit table count and their placement, for the
+ * gnpe.status g8_tables / g8_psram fields. */
+void gnpe_fastgcm_table_info(int *count, int *psram) {
+    if (count) *count = s_g8_count;
+    if (psram) *psram = (s_g8_caps & MALLOC_CAP_SPIRAM) != 0;
+}
+""")
+edit("esp32/main/fast_gcm.c",
+"""        if (rc != FAST_GCM_NOT_STARTED) return rc;   // output written: see fast_gcm()
+    }
+    atomic_fetch_add(&s_fallback, 1);
+    return __real_esp_aes_gcm_auth_decrypt(ctx, length, iv, iv_len, aad, aad_len, tag, tag_len,
+                                           input, output);""",
+"""        if (rc != FAST_GCM_NOT_STARTED) {   // output written: see fast_gcm()
+            gnpe_gcm_record(0, cls, length, t0);
+            return rc;
+        }
+    }
+    atomic_fetch_add(&s_fallback, 1);
+    int64_t t0 = esp_timer_get_time();
+    int rc = __real_esp_aes_gcm_auth_decrypt(ctx, length, iv, iv_len, aad, aad_len, tag, tag_len,
+                                             input, output);
+    gnpe_gcm_record(1, cls, length, t0);
+    return rc;""")
+
+# 7d. Serial-console Wi-Fi provisioning and stream control:
+# >wifi_add={...} / >wifi_list / >wifi_forget={...} and
+# >stream=<url> / >stream_stop / >stream_status on the wired
+# console, the same physical-access trust as >sdk_token=. The
+# parsing/saving lives in gnpe_face.c
+# (gnpe_serial_console_command); this only hooks the stock console
+# dispatch, guarded to this backend.
+edit("esp32/main/sdk_token_console.c",
+"""#include "sdk_token_console.h"
+""",
+"""#include "sdk_token_console.h"
+#if CONFIG_HOMEHUB_LED_BACKEND_GNPE_ST7735
+#include "gnpe_face.h"
+#endif
+""")
+edit("esp32/main/sdk_token_console.c",
+"""    if (proxy_command(line)) return true;
+""",
+"""    if (proxy_command(line)) return true;
+#if CONFIG_HOMEHUB_LED_BACKEND_GNPE_ST7735
+    if (gnpe_serial_console_command(line)) return true;
+#endif
+""")
+# No silent failures on this console: a '>' line nothing claimed
+# (a typo'd command) and a line too long for the reader both get
+# an answer in the same @<cmd> {"ok":false,"error":...} shape as
+# the GNPE commands. The line itself is never echoed back (it may
+# carry a token, a password or a signed URL).
+edit("esp32/main/sdk_token_console.c",
+"""    if (strncmp(line, COMMAND, strlen(COMMAND)) != 0) return false;
+""",
+"""    if (strncmp(line, COMMAND, strlen(COMMAND)) != 0) {
+#if CONFIG_HOMEHUB_LED_BACKEND_GNPE_ST7735 && !CONFIG_MUSE_WASM_APPS && !CONFIG_MUSE_AVATAR_SYNC
+        printf("@unknown {\\"ok\\":false,\\"error\\":\\"unknown_command\\"}\\n");
+        fflush(stdout);
+        return true;
+#else
+        return false;
+#endif
+    }
+""")
+edit("esp32/main/sdk_token_console.c",
+"""    if (!r->overflow && r->buf[0] == '>' && !muse_local_press_console(r->buf + 1)) sdk_token_console_command(r->buf + 1);
+""",
+"""    if (r->overflow && r->buf[0] == '>') {
+#if CONFIG_HOMEHUB_LED_BACKEND_GNPE_ST7735
+        printf("@unknown {\\"ok\\":false,\\"error\\":\\"line_too_long\\"}\\n");
+        fflush(stdout);
+#endif
+    } else if (!r->overflow && r->buf[0] == '>' && !muse_local_press_console(r->buf + 1)) sdk_token_console_command(r->buf + 1);
+""")
 
 # 8. Stored-secret obfuscation (NOT encryption): the SDK token and Wi-Fi
 # passwords are XORed with a keystream derived from the device MAC and a

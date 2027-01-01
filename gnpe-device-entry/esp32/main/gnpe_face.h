@@ -51,10 +51,10 @@ const char *gnpe_face_stream_start_error(void);
 /* Stream/Wi-Fi diagnostics as one JSON object string, for the tunnel
  * (gnpe.status, and gnpe.stream action=status): stream status,
  * connected SSID/channel/RSSI, recent rx rate, ring fill/minimum,
- * underruns, prefetch slots, heap/PSRAM, internal-RAM/DMA largest
- * blocks, lwIP error counters, uptime. Read-only; carries no
- * password, token or URL. Truncated safely if cap is too small
- * (callers use 2048). */
+ * underruns, prefetch slots, heap/PSRAM, uptime. Read-only; carries
+ * no password, token or URL. Truncated safely if cap is too small
+ * (callers use 2048; the TEMP fast_gcm profile object rides along
+ * while CONFIG_HOMEHUB_FAST_GCM measurement is in). */
 void gnpe_face_diag_json(char *out, size_t cap);
 
 /* Serial-console Wi-Fi provisioning (physical access only, like the

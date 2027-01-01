@@ -74,23 +74,29 @@ CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
 
 # Faster AES-GCM GHASH (SDK main/fast_gcm.c). Upstream defaults it
 # on only for ESP32-C5 + PSRAM; the S3 meets the same conditions
-# (hardware AES, no GCM engine), so enable it here: it wraps
-# ESP-IDF's one-shot esp_aes_gcm_crypt_and_tag /
-# esp_aes_gcm_auth_decrypt, which the PSA driver calls for TLS
-# records, Noise transport messages and QUIC packet protection.
-# CTR stays on the AES DMA engine; GHASH uses per-key cached
-# tables and PSRAM data is staged through internal RAM. Measured
-# on device 2027-01-01: QUIC packet protection 0.55 us/B (8-bit
-# tables in internal RAM) / 0.581 us/B (tables in PSRAM) vs
-# 0.80 us/B (IDF path), but the defaults' ~19 KB internal-RAM
-# residency (up to four 4 KB 8-bit tables, a 2 KB static staging
-# buffer, ~1.3 KB of per-key state) surfaced ENOMEM / PSA -132
-# during QUIC streaming, and mode switches do not free the
-# tables. gnpe_face_init therefore calls
-# fast_gcm_set_table_psram(true) before any GCM operation:
-# tables in PSRAM, ~3.3 KB internal left, internal RAM kept for
-# QUIC/tunnel.
+# (hardware AES, no GCM engine), so enable it here for on-device
+# measurement (2027-01-01): it wraps ESP-IDF's one-shot
+# esp_aes_gcm_crypt_and_tag / esp_aes_gcm_auth_decrypt, which the
+# PSA driver calls for TLS records, Noise transport messages and
+# QUIC packet protection. CTR stays on the AES DMA engine; GHASH
+# uses per-key cached tables and PSRAM data is staged through
+# internal RAM. Measured on device 2027-01-01: QUIC packet
+# protection 0.55 us/B (8-bit tables) vs 0.80 us/B (IDF path),
+# but the defaults' ~19 KB internal-RAM residency (up to four
+# 4 KB 8-bit tables, a 2 KB static staging buffer, ~1.3 KB of
+# per-key state) surfaced ENOMEM / PSA -132 during Doom QUIC
+# streaming, and mode switches do not free the tables. This
+# variant therefore calls fast_gcm_set_table_psram(true) in
+# gnpe_face_init (tables in PSRAM, ~3.3 KB internal left) and
+# adds TEMP internal-RAM/DMA/lwIP diagnostics to gnpe.status;
+# not yet device-verified.
+# Temporary profile counters for the measurement live in
+# apply_gnpe_entry.py section 7g and gnpe_face.c (gnpe.status
+# "gcm" object, serial >gcm_mode= / >gcm_prof_reset); remove
+# those after measuring, and drop this line too if the fast path
+# turns out not to pay on the S3.
 CONFIG_HOMEHUB_FAST_GCM=y
-# lwIP mem/udp error counters for the gnpe.status diagnostics
-# (pool-exhaustion signals; see gnpe_face_diag_json).
+# TEMP (2027-01-01 fast_gcm PSRAM-table measurement): lwIP
+# mem/udp error counters for gnpe.status; remove with the
+# profile hooks after measuring.
 CONFIG_LWIP_STATS=y
